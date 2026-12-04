@@ -2,6 +2,9 @@
 
 [English](#english) | [中文](#中文说明)
 
+> 写入格式限制：一条 WAL 记录最多容纳 65,535 个序列，同一序列在单批中最多 255 个标签和 255 个字段；单个名称或字符串值最多 65,535 UTF-8 字节。超出上限返回错误，不会截断后确认成功。高基数批次可拆分重试。
+> 含逗号的标签键或值、含等号的标签键，使用无歧义存储编码。旧版无法正确读取这种新版编码；回滚应使用升级前备份。
+
 ## English
 
 MiniInflux.Net10 is a small single-node time-series database built with .NET 10 and ASP.NET Core Minimal API. It implements a practical subset of InfluxDB 1.x: Line Protocol writes, InfluxQL subset queries, WAL + segment storage, continuous queries, a small admin UI, and an offline management CLI.

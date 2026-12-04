@@ -1,41 +1,90 @@
+using System.Buffers.Text;
 using System.Text;
+
 namespace MiniInflux.Net10.Model;
 
 public readonly record struct SeriesKey(string Measurement, string TagsCanonical)
 {
-    public static SeriesKey From(Point p)
+    private const string EncodedPrefix = "!1:";
+
+    public static SeriesKey From(Point p) => new(p.Measurement,
+        p.Tags.Count == 0 ? "" : p.TagsCanonical ?? EncodeTags(p.Tags));
+
+    public static string EncodeTags(IReadOnlyDictionary<string, string> tags)
     {
-        if (p.Tags.Count == 0) return new(p.Measurement, "");
-        if (p.TagsCanonical != null) return new(p.Measurement, p.TagsCanonical);
-        var sb = new StringBuilder(p.Tags.Count * 16);
+        if (tags.Count == 0) return "";
+        var sb = new StringBuilder(tags.Count * 16);
         string? previous = null;
         var sorted = true;
-        foreach (var kv in p.Tags)
+        foreach (var (key, value) in tags)
         {
+            if (key.AsSpan().IndexOfAny(',', '=') >= 0 || value.Contains(','))
+                return EncodeDelimitedTags(tags);
             if (previous != null)
             {
-                if (string.CompareOrdinal(previous, kv.Key) > 0)
-                {
-                    sorted = false;
-                    break;
-                }
+                if (string.CompareOrdinal(previous, key) > 0) sorted = false;
                 sb.Append(',');
             }
-
-            sb.Append(kv.Key).Append('=').Append(kv.Value);
-            previous = kv.Key;
+            sb.Append(key).Append('=').Append(value);
+            previous = key;
         }
 
+        // Preserve the legacy on-disk spelling for unambiguous tags.
         if (!sorted)
         {
             sb.Clear();
-            foreach (var kv in p.Tags.OrderBy(x => x.Key, StringComparer.Ordinal))
+            foreach (var (key, value) in tags.OrderBy(x => x.Key, StringComparer.Ordinal))
             {
                 if (sb.Length > 0) sb.Append(',');
-                sb.Append(kv.Key).Append('=').Append(kv.Value);
+                sb.Append(key).Append('=').Append(value);
             }
         }
-
-        return new(p.Measurement, sb.ToString());
+        return sb.ToString();
     }
+
+    private static string EncodeDelimitedTags(IReadOnlyDictionary<string, string> tags)
+    {
+        // Base64Url is unpadded and has neither '=' nor '.'. Every nonempty legacy key
+        // contains '=', so even user tags starting with "!1:" cannot collide.
+        var sb = new StringBuilder(EncodedPrefix);
+        foreach (var (key, value) in tags.OrderBy(x => x.Key, StringComparer.Ordinal))
+        {
+            if (sb.Length > EncodedPrefix.Length) sb.Append('.');
+            sb.Append(Base64Url.EncodeToString(Encoding.UTF8.GetBytes(key))).Append('.')
+              .Append(Base64Url.EncodeToString(Encoding.UTF8.GetBytes(value)));
+        }
+        return sb.ToString();
+    }
+
+    private static bool IsEncoded(string s) =>
+        s.StartsWith(EncodedPrefix, StringComparison.Ordinal) && !s.Contains('=');
+
+    public static Dictionary<string, string> DecodeTags(string s)
+    {
+        var tags = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (IsEncoded(s))
+        {
+            var parts = s[EncodedPrefix.Length..].Split('.');
+            if (parts.Length % 2 != 0) throw new FormatException("invalid encoded series tags");
+            for (int i = 0; i < parts.Length; i += 2)
+                tags.Add(Encoding.UTF8.GetString(Base64Url.DecodeFromChars(parts[i])),
+                    Encoding.UTF8.GetString(Base64Url.DecodeFromChars(parts[i + 1])));
+        }
+        else if (s.Length > 0)
+        {
+            foreach (var part in s.Split(','))
+            {
+                var eq = part.IndexOf('=');
+                if (eq > 0) tags[part[..eq]] = part[(eq + 1)..];
+            }
+        }
+        return tags;
+    }
+
+    public static string DisplayTags(string s) => IsEncoded(s)
+        ? string.Join(",", DecodeTags(s).Select(kv => $"{EscapeTag(kv.Key)}={EscapeTag(kv.Value)}"))
+        : s;
+
+    private static string EscapeTag(string tag) =>
+        tag.Replace("\\", "\\\\").Replace(",", "\\,").Replace("=", "\\=").Replace(" ", "\\ ");
 }

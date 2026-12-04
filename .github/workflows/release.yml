@@ -1,0 +1,121 @@
+name: Package and release MiniInflux
+
+on:
+  push:
+    paths:
+      - Directory.Build.props
+      - docs/releases/**
+      - .github/workflows/release.yml
+      - scripts/release-smoke.py
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
+
+  package:
+    name: Package and smoke-test Native AOT / ${{ matrix.rid }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: win-x64
+            runner: windows-latest
+            exe: .exe
+          - rid: linux-x64
+            runner: ubuntu-latest
+            exe: ''
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Ensure Linux Native AOT toolchain
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+      - name: Build, run and package the binaries
+        env:
+          TARGET_RID: ${{ matrix.rid }}
+          EXE: ${{ matrix.exe }}
+        run: |
+          $version = ([xml](Get-Content -Raw Directory.Build.props)).Project.PropertyGroup.Version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid release version: $version" }
+          if (!(Test-Path "docs/releases/v$version.md")) { throw "Missing release notes for $version" }
+          dotnet publish MiniInflux/MiniInflux.csproj -c Release -r $env:TARGET_RID --self-contained true -o dist/server
+          if ($LASTEXITCODE -ne 0) { throw "Server publish failed" }
+          dotnet publish MiniInflux.Cli/MiniInflux.Cli.csproj -c Release -r $env:TARGET_RID --self-contained true -o dist/cli
+          if ($LASTEXITCODE -ne 0) { throw "CLI publish failed" }
+          New-Item -ItemType Directory -Path assets, smoke/server, smoke/cli | Out-Null
+          foreach ($name in @('server','cli')) {
+            $label = if ($name -eq 'server') { 'MiniInflux' } else { 'miniinfluxctl' }
+            $asset = "$label-v$version-$env:TARGET_RID"
+            Get-ChildItem "dist/$name" -Include *.pdb,*.dbg -File -Recurse | Remove-Item
+            if ($IsWindows) {
+              Compress-Archive -Path "dist/$name/*" -DestinationPath "assets/$asset.zip"
+              Expand-Archive -Path "assets/$asset.zip" -DestinationPath "smoke/$name"
+            } else {
+              tar -czf "assets/$asset.tar.gz" -C "dist/$name" .
+              if ($LASTEXITCODE -ne 0) { throw "Packaging failed" }
+              tar -xzf "assets/$asset.tar.gz" -C "smoke/$name"
+              if ($LASTEXITCODE -ne 0) { throw "Unpacking failed" }
+            }
+          }
+          python scripts/release-smoke.py "smoke/server/MiniInflux$env:EXE" "smoke/cli/miniinfluxctl$env:EXE" $version
+          if ($LASTEXITCODE -ne 0) { throw "Packaged binary smoke test failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.rid }}
+          path: assets/*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [verify, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: miniinflux-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: assets
+      - name: Publish the validated archives and SHA-256 checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$(python3 -c 'import xml.etree.ElementTree as x; print(x.parse("Directory.Build.props").findtext("PropertyGroup/Version"))')"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            gh release view "$tag" --json isDraft,assets --jq 'select(.isDraft == false and (.assets | length) == 5)' | grep -q .
+            echo "Release $tag is already published; leaving it unchanged."
+            exit 0
+          else
+            status=$?
+            if [[ $status != 2 ]]; then exit "$status"; fi
+          fi
+          (
+            cd assets
+            files=("MiniInflux-$tag-win-x64.zip" "miniinfluxctl-$tag-win-x64.zip" \
+                   "MiniInflux-$tag-linux-x64.tar.gz" "miniinfluxctl-$tag-linux-x64.tar.gz")
+            sha256sum "${files[@]}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            gh release create "$tag" "${files[@]}" SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "MiniInflux $tag" \
+              --notes-file "../docs/releases/$tag.md" --latest
+          )

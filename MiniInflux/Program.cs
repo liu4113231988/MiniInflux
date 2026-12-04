@@ -1378,8 +1378,9 @@ async Task<IResult> WritePointsAsync(HttpRequest request, string db, string? rp,
     var body = bodyBuffer.AsSpan(0, bodyLength);
     if (bodyLength == 0 || body.IndexOfAnyExcept(" \t\r\n\v\f"u8) < 0)
         return Results.NoContent();
+    rp ??= engine.GetDefaultRpName(db);
     if (options.Http.WriteTracing)
-        runtimeLogger.LogDebug("write trace db={Db} rp={Rp} precision={Precision} body={Body}", db, rp ?? "autogen", precision ?? "ns", Encoding.UTF8.GetString(body));
+        runtimeLogger.LogDebug("write trace db={Db} rp={Rp} precision={Precision} body={Body}", db, rp, precision ?? "ns", Encoding.UTF8.GetString(body));
 
     try
     {
@@ -1387,42 +1388,42 @@ async Task<IResult> WritePointsAsync(HttpRequest request, string db, string? rp,
         if (points.Count == 0) return Results.NoContent();
         try
         {
-            await writeQueue.EnqueueAsync(db, rp ?? "autogen", points, request.HttpContext.RequestAborted);
+            await writeQueue.EnqueueAsync(db, rp, points, request.HttpContext.RequestAborted);
             metrics.RecordWrite(points.Count);
-            runtimeLogger.LogDebug("write accepted db={Db} rp={Rp} points={PointCount}", db, rp ?? "autogen", points.Count);
+            runtimeLogger.LogDebug("write accepted db={Db} rp={Rp} points={PointCount}", db, rp, points.Count);
             return Results.NoContent();
         }
         catch (FieldConflictException ex)
         {
-            runtimeLogger.LogWarning(ex, "write rejected by field conflict db={Db} rp={Rp}", db, rp ?? "autogen");
+            runtimeLogger.LogWarning(ex, "write rejected by field conflict db={Db} rp={Rp}", db, rp);
             return isV2
                 ? Results.Json(new V2ErrorResponse("invalid", ex.Message), AppJsonContext.Default.V2ErrorResponse, statusCode: 400)
                 : Results.BadRequest(new ErrorResponse(ex.Message));
         }
         catch (CardinalityLimitExceededException ex)
         {
-            runtimeLogger.LogWarning("write rejected by cardinality limit db={Db} rp={Rp}", db, rp ?? "autogen");
+            runtimeLogger.LogWarning("write rejected by cardinality limit db={Db} rp={Rp}", db, rp);
             return isV2
                 ? Results.Json(new V2ErrorResponse("too many requests", ex.Message), AppJsonContext.Default.V2ErrorResponse, statusCode: 429)
                 : Results.StatusCode(429);
         }
         catch (MemoryLimitExceededException ex)
         {
-            runtimeLogger.LogWarning("write rejected by memory limit db={Db} rp={Rp}", db, rp ?? "autogen");
+            runtimeLogger.LogWarning("write rejected by memory limit db={Db} rp={Rp}", db, rp);
             return isV2
                 ? Results.Json(new V2ErrorResponse("too many requests", ex.Message), AppJsonContext.Default.V2ErrorResponse, statusCode: 429)
                 : Results.StatusCode(429);
         }
         catch (WriteQueueFullException ex)
         {
-            runtimeLogger.LogWarning("write rejected by queue pressure db={Db} rp={Rp}", db, rp ?? "autogen");
+            runtimeLogger.LogWarning("write rejected by queue pressure db={Db} rp={Rp}", db, rp);
             return isV2
                 ? Results.Json(new V2ErrorResponse("too many requests", ex.Message), AppJsonContext.Default.V2ErrorResponse, statusCode: 429)
                 : Results.StatusCode(429);
         }
         catch (DiskSpaceExceededException ex)
         {
-            runtimeLogger.LogWarning("write rejected because disk space is below the floor db={Db} rp={Rp}", db, rp ?? "autogen");
+            runtimeLogger.LogWarning("write rejected because disk space is below the floor db={Db} rp={Rp}", db, rp);
             return isV2
                 ? Results.Json(new V2ErrorResponse("unavailable", ex.Message), AppJsonContext.Default.V2ErrorResponse, statusCode: 503)
                 : Results.StatusCode(503);
@@ -1434,7 +1435,7 @@ async Task<IResult> WritePointsAsync(HttpRequest request, string db, string? rp,
         }
         catch (IOException ex)
         {
-            runtimeLogger.LogError(ex, "write rejected because storage is unavailable db={Db} rp={Rp}", db, rp ?? "autogen");
+            runtimeLogger.LogError(ex, "write rejected because storage is unavailable db={Db} rp={Rp}", db, rp);
             return isV2
                 ? Results.Json(new V2ErrorResponse("unavailable", ex.Message), AppJsonContext.Default.V2ErrorResponse, statusCode: 503)
                 : Results.StatusCode(503);
@@ -1442,7 +1443,7 @@ async Task<IResult> WritePointsAsync(HttpRequest request, string db, string? rp,
     }
     catch (Exception ex)
     {
-        runtimeLogger.LogWarning(ex, "write parse failure db={Db} rp={Rp}", db, rp ?? "autogen");
+        runtimeLogger.LogWarning(ex, "write parse failure db={Db} rp={Rp}", db, rp);
         return isV2
             ? Results.Json(new V2ErrorResponse("invalid", ex.Message), AppJsonContext.Default.V2ErrorResponse, statusCode: 400)
             : Results.BadRequest(new ErrorResponse(ex.Message));

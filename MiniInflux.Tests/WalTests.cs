@@ -20,6 +20,30 @@ public class WalTests : IDisposable
     }
 
     [Fact]
+    public void AppendBatch_UnrepresentableTagCount_DoesNotPoisonFollowingReplay()
+    {
+        var dir = Path.Combine(_testDir, "limits");
+        var tooManyTags = Enumerable.Range(0, 256).ToDictionary(i => $"t{i}", _ => "v");
+        static Point Create(Dictionary<string, string> tags) => new()
+        {
+            Measurement = "pump", Tags = tags, TimestampNs = 123,
+            Fields = new() { ["v"] = FieldValue.FromInteger(42) }
+        };
+
+        using (var writer = new WalManager(dir))
+        {
+            var before = writer.CurrentPosition;
+            Assert.Throws<FormatException>(() => writer.AppendBatch("plant", "autogen", [Create(tooManyTags)]));
+            Assert.Equal(before, writer.CurrentPosition);
+            writer.AppendBatch("plant", "autogen", [Create(new() { ["host"] = "a" })]);
+        }
+        using var reader = new WalManager(dir);
+        var record = Assert.Single(reader.ReplayWithPositions());
+        Assert.Equal("a", record.Point.Tags["host"]);
+        Assert.Equal(42L, record.Point.Fields["v"].Integer);
+    }
+
+    [Fact]
     public void AppendBatch_Empty_DoesNotAdvancePosition()
     {
         using var wal = new WalManager(Path.Combine(_testDir, "empty"));

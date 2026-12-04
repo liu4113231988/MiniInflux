@@ -56,18 +56,19 @@ ddl() {
         jq -e 'has("results") and all(.results[]; has("error") | not)' >/dev/null
 }
 ddl 'CREATE DATABASE plant'
-ddl 'CREATE RETENTION POLICY archived ON plant DURATION INF REPLICATION 1'
-curl -fsS --max-time 15 "$source_url/write?db=plant&precision=n" --data-binary @- <<'LP'
+ddl 'CREATE RETENTION POLICY archived ON plant DURATION INF REPLICATION 1 DEFAULT'
+curl -fsS --max-time 15 "$source_url/write?db=plant&rp=autogen&precision=n" --data-binary @- <<'LP'
 pump,host=a,zone=e count=9007199254740993i,ratio=2.0,ok=true,msg="on\\path\"ok" 1764762000000000123
 pump,host=a,zone=e count=99i 1764762000000000124
 pump,host=b,zone=e count=-3i 1764762000000000125
+pump,host=b\,zone\=e count=18i 1764762000000000125
 LP
 curl -fsS --max-time 15 "$source_url/write?db=plant&rp=archived&precision=n" --data-binary \
     'pump,host=c,zone=w count=7i 1764762000000000126'
 
 # A first snapshot creates a TSM file. The subsequent deletion must survive in the backup.
 "$influxd" backup -portable -host "127.0.0.1:$backup_port" -db plant "$tmp/pre-delete"
-ddl 'DELETE FROM pump WHERE time = 1764762000000000124'
+ddl 'DELETE FROM "autogen"."pump" WHERE time = 1764762000000000124'
 "$influxd" backup -portable -host "127.0.0.1:$backup_port" -db plant "$tmp/portable"
 for shard in "$tmp/portable/"*.tar.gz; do tar -tzf "$shard"; done >"$tmp/backup-files.txt"
 grep -q '\.tombstone$' "$tmp/backup-files.txt"
@@ -123,14 +124,25 @@ def query(q):
 by_host = {}
 for series in query('SELECT * FROM "autogen"."pump" GROUP BY *'):
     tags = series["tags"]
-    assert tags["zone"] == "e", tags
+    if tags["host"] == "b,zone=e":
+        assert tags == {"host": "b,zone=e"}, tags
+    else:
+        assert tags["zone"] == "e", tags
     by_host[tags["host"]] = [dict(zip(series["columns"], row)) for row in series["values"]]
 assert by_host == {
     "a": [{"time": 1764762000000000123, "count": 9007199254740993, "ratio": 2.0, "ok": True, "msg": 'on\\path"ok'}],
     "b": [{"time": 1764762000000000125, "count": -3, "ratio": None, "ok": None, "msg": None}],
+    "b,zone=e": [{"time": 1764762000000000125, "count": 18, "ratio": None, "ok": None, "msg": None}],
 }, by_host
 other = query('SELECT count FROM "archived"."pump" GROUP BY *')
 assert len(other) == 1 and other[0]["tags"] == {"host":"c", "zone":"w"} and other[0]["values"] == [[1764762000000000126,7]], other
+from urllib.request import Request
+write = Request(f"http://127.0.0.1:{sys.argv[1]}/write?db=plant&precision=ns",
+    data=b"pump,host=c,zone=w count=8i 1764762000000000127")
+with urlopen(write, timeout=10) as response:
+    assert response.status == 204
+default = query("SELECT count FROM pump GROUP BY *")
+assert len(default) == 1 and default[0]["values"] == [[1764762000000000126,7], [1764762000000000127,8]], default
 schema = dict(query('SHOW FIELD KEYS FROM pump')[0]["values"])
 assert schema == {"count":"integer", "ratio":"float", "ok":"boolean", "msg":"string"}, schema
 PY

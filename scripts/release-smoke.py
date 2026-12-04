@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Run the packaged native executables, not the framework-dependent test build."""
+import argparse
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import time
+from urllib.error import URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+p = argparse.ArgumentParser()
+p.add_argument("server", type=Path)
+p.add_argument("cli", type=Path)
+p.add_argument("version")
+args = p.parse_args()
+server = args.server.resolve()
+cli = args.cli.resolve()
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    with socket.socket() as bind:
+        bind.bind(("127.0.0.1", 0))
+        port = bind.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    env = {
+        **os.environ,
+        "DOTNET_ENVIRONMENT": "Development",
+        "MINI_INFLUX_DATA": str(root / "data"),
+        "Http__BindAddress": f"127.0.0.1:{port}",
+        "Storage__MinFreeDiskBytes": "0",
+        "Wal__SyncOnWrite": "true",
+    }
+    log = root / "server.log"
+    try:
+        with log.open("wb") as out, subprocess.Popen(
+            [str(server)], cwd=root, env=env, stdout=out, stderr=subprocess.STDOUT
+        ) as process:
+            try:
+                for attempt in range(60):
+                    if process.poll() is not None:
+                        raise RuntimeError(f"server exited with {process.returncode}")
+                    try:
+                        with urlopen(url + "/health", timeout=2) as response:
+                            assert json.load(response)["Status"] == "pass"
+                        break
+                    except (URLError, TimeoutError):
+                        time.sleep(.25)
+                else:
+                    raise RuntimeError("server did not become healthy")
+                with urlopen(url + "/ping", timeout=10) as response:
+                    assert response.status == 204
+                    assert response.headers["X-Influxdb-Version"] == args.version + ".0", response.headers
+                subprocess.run([str(server), "--healthcheck"], cwd=root, env=env, check=True, timeout=15)
+                request = Request(url + "/write?db=smoke&precision=ns",
+                                  data=b"pump,host=a value=9007199254740993i 1764762000000000123")
+                with urlopen(request, timeout=10) as response:
+                    assert response.status == 204
+                params = urlencode(dict(db="smoke", epoch="ns", q="SELECT value FROM pump GROUP BY *"))
+                with urlopen(url + "/query?" + params, timeout=10) as response:
+                    result = json.load(response)["results"][0]
+                    assert result["series"][0]["values"] == [[1764762000000000123, 9007199254740993]], result
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+        help_result = subprocess.run([str(cli), "--help"], capture_output=True, text=True, check=True, timeout=15)
+        assert "influxdb-portable" in help_result.stdout, help_result
+        subprocess.run([str(cli), "validate", "data-dir", "--data", str(root / "data")],
+                       cwd=root, check=True, timeout=15)
+    except Exception:
+        if log.exists():
+            print(log.read_text(encoding="utf-8", errors="replace"))
+        raise
+print(f"Packaged server and CLI {args.version} passed smoke tests")

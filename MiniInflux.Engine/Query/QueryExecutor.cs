@@ -3144,17 +3144,17 @@ public sealed class QueryExecutor
         var groups = new Dictionary<string, (Dictionary<string,string> Tags, List<Point> Points)>(StringComparer.Ordinal);
         // ponytail: keys are built from a fixed sorted tag order without allocating a tag dictionary
         // per point — the dictionary is only materialized when a group is first created.
-        var sortedTags = groupByTags.OrderBy(k => k, StringComparer.Ordinal).ToArray();
+        var sortedTags = groupByTags.OrderBy(k => k, StringComparer.Ordinal).ToList();
         foreach (var p in points)
         {
             string key;
             if (groupByAllTags)
             {
-                key = p.TagsCanonical ?? "";
+                key = SeriesKey.From(p).TagsCanonical;
             }
             else
             {
-                key = string.Join(",", sortedTags.Where(g => p.Tags.ContainsKey(g)).Select(g => g + "=" + p.Tags[g]));
+                key = BuildGroupByTagKey(p.Tags, sortedTags, groupByAllTags: false);
             }
             if (!groups.TryGetValue(key, out var entry))
             {
@@ -4056,26 +4056,9 @@ public sealed class QueryExecutor
 
     static string UnescapeGroupKeyPart(string v) => v.Replace("%00", "\0").Replace("%25", "%");
 
-    static string ToCanonicalTagKey(IReadOnlyDictionary<string, string> tags) =>
-        string.Join(",",
-            tags.OrderBy(kv => kv.Key, StringComparer.Ordinal)
-                .Select(kv => $"{kv.Key}={kv.Value}"));
+    static string ToCanonicalTagKey(IReadOnlyDictionary<string, string> tags) => SeriesKey.EncodeTags(tags);
 
-    static Dictionary<string, string> ParseTagsCanonical(string tagsCanonical)
-    {
-        var result = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (string.IsNullOrEmpty(tagsCanonical))
-            return result;
-
-        foreach (var pair in tagsCanonical.Split(','))
-        {
-            var separator = pair.IndexOf('=');
-            if (separator > 0)
-                result[pair[..separator]] = pair[(separator + 1)..];
-        }
-
-        return result;
-    }
+    static Dictionary<string, string> ParseTagsCanonical(string tagsCanonical) => SeriesKey.DecodeTags(tagsCanonical);
 
     static object? CombineMin(List<BlockStats> stats, List<double> bufferValues)
     {
@@ -4835,6 +4818,7 @@ public sealed class QueryExecutor
 
     static string FormatSeriesKey(string? measurement, string tagsCanonical)
     {
+        tagsCanonical = SeriesKey.DisplayTags(tagsCanonical);
         if (measurement == null) return tagsCanonical;
         return string.IsNullOrWhiteSpace(tagsCanonical) ? measurement : $"{measurement},{tagsCanonical}";
     }

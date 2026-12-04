@@ -1,3 +1,4 @@
+using MiniInflux.Net10.Model;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -714,7 +715,7 @@ public sealed class Manifest
             var tagSeriesMap = new Dictionary<string, Dictionary<string, HashSet<string>>>(StringComparer.Ordinal);
             foreach (var tagsCanonical in remaining)
             {
-                foreach (var (key, value) in ParseTags(tagsCanonical))
+                foreach (var (key, value) in SeriesKey.DecodeTags(tagsCanonical))
                 {
                     if (!tagMap.TryGetValue(key, out var vals))
                     { vals = new(StringComparer.Ordinal); tagMap[key] = vals; }
@@ -729,16 +730,6 @@ public sealed class Manifest
             }
             dbInfo.TagIndex[measurement] = tagMap;
             dbInfo.TagSeriesIndex[measurement] = tagSeriesMap;
-        }
-    }
-
-    private static IEnumerable<(string Key, string Value)> ParseTags(string tagsCanonical)
-    {
-        if (string.IsNullOrWhiteSpace(tagsCanonical)) yield break;
-        foreach (var part in tagsCanonical.Split(',', StringSplitOptions.RemoveEmptyEntries))
-        {
-            var i = part.IndexOf('=');
-            if (i > 0) yield return (part[..i], part[(i + 1)..]);
         }
     }
 

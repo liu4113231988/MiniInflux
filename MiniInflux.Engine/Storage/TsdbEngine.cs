@@ -2642,8 +2642,7 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         }
     }
 
-    private static Dictionary<string, string> ParseTags(string s)
-    { var d = new Dictionary<string, string>(StringComparer.Ordinal); if (string.IsNullOrEmpty(s)) return d; foreach (var p in s.Split(',')) { var i = p.IndexOf('='); if (i > 0) d[p[..i]] = p[(i + 1)..]; } return d; }
+    private static Dictionary<string, string> ParseTags(string s) => SeriesKey.DecodeTags(s);
 
     /// <summary>
     /// Parse a canonical tag string into key/value pairs, memoizing the split result per distinct
