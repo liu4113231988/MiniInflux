@@ -66,10 +66,14 @@ LP
 curl -fsS --max-time 15 "$source_url/write?db=plant&rp=archived&precision=n" --data-binary \
     'pump,host=c,zone=w count=7i 1764762000000000126'
 
+ddl 'CREATE DATABASE auxiliary'
+curl -fsS --max-time 15 "$source_url/write?db=auxiliary&precision=n" --data-binary \
+    'fan count=88i 1764762000000000126'
+
 # A first snapshot creates a TSM file. The subsequent deletion must survive in the backup.
 "$influxd" backup -portable -host "127.0.0.1:$backup_port" -db plant "$tmp/pre-delete"
 ddl 'DELETE FROM "autogen"."pump" WHERE time = 1764762000000000124'
-"$influxd" backup -portable -host "127.0.0.1:$backup_port" -db plant "$tmp/portable"
+"$influxd" backup -portable -host "127.0.0.1:$backup_port" "$tmp/portable"
 for shard in "$tmp/portable/"*.tar.gz; do tar -tzf "$shard"; done >"$tmp/backup-files.txt"
 grep -q '\.tombstone$' "$tmp/backup-files.txt"
 kill "$src_pid"
@@ -88,6 +92,26 @@ run_cli() {
 run_cli import influxdb-portable --path "$tmp/portable" --data "$tmp/target" --influx-inspect "$inspect" --dry-run
 test ! -d "$tmp/target" || test -z "$(ls -A "$tmp/target")"
 run_cli import influxdb-portable --path "$tmp/portable" --data "$tmp/target" --influx-inspect "$inspect"
+# The unfiltered import includes both databases; --db selects both RPs from just plant.
+test -d "$tmp/target/db/auxiliary"
+run_cli import influxdb-portable --path "$tmp/portable" --db plant --data "$tmp/plant-only" \
+    --influx-inspect "$inspect" --format json |
+    jq -e '.Database == "plant" and .Shards == 2 and .DryRun == false' >/dev/null
+test -d "$tmp/plant-only/db/plant/archived"
+test ! -e "$tmp/plant-only/db/auxiliary"
+if run_cli import influxdb-portable --path "$tmp/portable" --db missing --data "$tmp/missing" --influx-inspect "$inspect"; then
+    echo 'Importer accepted a database missing from the manifest' >&2
+    exit 1
+fi
+test ! -e "$tmp/missing"
+# A missing shard from another database must not block a filtered import.
+cp -a "$tmp/portable" "$tmp/filtered"
+unselected=$(jq -r '.files[] | select(.database == "auxiliary") | .fileName' "$tmp/filtered/"*.manifest)
+test -n "$unselected"
+rm -- "$tmp/filtered/$unselected"
+run_cli import influxdb-portable --path "$tmp/filtered" --db plant --data "$tmp/dry-filtered" \
+    --influx-inspect "$inspect" --dry-run
+test ! -e "$tmp/dry-filtered"
 (cd "$tmp/portable"; sha256sum --check "$tmp/backup-before.sha256")
 if run_cli import influxdb-portable --path "$tmp/portable" --data "$tmp/target" --influx-inspect "$inspect"; then
     echo 'Importer overwrote an existing target' >&2
@@ -103,7 +127,7 @@ if run_cli import influxdb-portable --path "$tmp/corrupt" --data "$tmp/rejected"
 fi
 test ! -d "$tmp/rejected" || test -z "$(ls -A "$tmp/rejected")"
 
-DOTNET_ENVIRONMENT=Development MINI_INFLUX_DATA="$tmp/target" \
+DOTNET_ENVIRONMENT=Development MINI_INFLUX_DATA="$tmp/plant-only" \
     Http__BindAddress="127.0.0.1:$mini_port" dotnet "$server" >"$tmp/mini.log" 2>&1 &
 mini_pid=$!
 wait_ready "http://127.0.0.1:$mini_port/health"

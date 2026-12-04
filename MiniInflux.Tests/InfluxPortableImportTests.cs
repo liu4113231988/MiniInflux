@@ -103,6 +103,26 @@ public sealed class InfluxPortableImportTests : IDisposable
         Assert.False(Directory.Exists(target));
     }
 
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("DB")]
+    [InlineData(" ")]
+    public void Import_DatabaseFilterMissingOrBlank_LeavesTargetUntouched(string database)
+    {
+        var source = MakeBackup();
+        var target = Path.Combine(_root, "target");
+        var inspector = FakeInspector(emitWarning: false);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var command = new[] { "import", "influxdb-portable", "--path", source, "--data", target,
+            "--influx-inspect", inspector, "--db", database };
+        Assert.Equal(2, ManagementCli.TryRun(command, CommandLineOptions.Parse(command), output, error));
+        Assert.Contains(database == " " ? "missing value for --db" : $"database '{database}' has no data shards",
+            error.ToString());
+        Assert.False(Path.Exists(target));
+        Assert.False(Path.Exists(target + ".miniinflux.lock"));
+    }
+
     private string FakeInspector(bool emitWarning, bool brokenBlock = false)
     {
         var file = Path.Combine(_root, "influx_inspect");

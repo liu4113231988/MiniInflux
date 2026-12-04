@@ -201,12 +201,13 @@ docker run -d --name miniinflux \
 
 ```bash
 miniinfluxctl import influxdb-portable --path /backups/plant \
-  --data /srv/miniinflux/plant-imported --influx-inspect /opt/influxdb-1.12/influx_inspect --dry-run
+  --db plant --data /srv/miniinflux/plant-imported --influx-inspect /opt/influxdb-1.12/influx_inspect --dry-run
 miniinfluxctl import influxdb-portable --path /backups/plant \
-  --data /srv/miniinflux/plant-imported --influx-inspect /opt/influxdb-1.12/influx_inspect
+  --db plant --data /srv/miniinflux/plant-imported --influx-inspect /opt/influxdb-1.12/influx_inspect
 ```
 
 - `--path` 可传入备份目录或对应的 `.manifest` 文件；若目录里有多个清单，请传具体文件。只导入该清单列出的分片，不会自动重组增量备份链；不支持 legacy 格式。Windows 请传本机可信的 `influx_inspect.exe` 的绝对路径。
+- `--db NAME` 可选，按大小写精确匹配源数据库名，只导入该库在所选清单中的分片，不改名。省略时导入清单中的全部库。指定库在清单中没有分片时会报错，不创建目标库。
 - 保留数据库和保留策略名称、纳秒时间戳、标签和支持的字段类型（有符号整型、浮点、布尔、字符串），不把已删除的点重新导入。为保护历史数据，新库的保留时长为无限；源库用户、连续查询和保留时长不迁移，需另行配置。
 - `--data` 必须是新目录或空目录，且不能在备份目录内。备份只读，导入先在目标同卷暂存，成功后才切换到目标路径。`--dry-run` 也会读取、验证和暂存数据，但不会保留结果。所需空间包括目标库及当前解压的分片，请为大备份提前留足空间。
 - 用新目录启动独立 MiniInflux 验证后再切换生产。核对分库、保留策略、时间范围、标签和字段类型；不要覆盖正在使用的数据目录。

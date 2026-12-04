@@ -22,12 +22,12 @@ internal static class InfluxPortableImport
     internal sealed record Plan(string Manifest, IReadOnlyList<Shard> Shards, IReadOnlyDictionary<string, string> Defaults);
     internal readonly record struct Result(string Manifest, string Data, int Shards, long FieldValues, bool DryRun);
 
-    internal static Result Import(string source, string target, string inspector, MiniInfluxOptions options, bool dryRun)
+    internal static Result Import(string source, string target, string inspector, MiniInfluxOptions options, bool dryRun, string? database = null)
     {
         if (!Path.IsPathFullyQualified(inspector) || !File.Exists(inspector))
             throw new ArgumentException("--influx-inspect must be the absolute path to an installed InfluxDB 1.12 influx_inspect executable");
 
-        var plan = PlanBackup(source);
+        var plan = PlanBackup(source, database);
         target = Path.TrimEndingDirectorySeparator(Path.GetFullPath(target));
         var targetParent = Path.GetDirectoryName(target)
             ?? throw new ArgumentException("--data must be a new directory, not a filesystem root");
@@ -117,8 +117,9 @@ internal static class InfluxPortableImport
             throw new InvalidOperationException($"import destination must be a new or empty directory: {target}");
     }
 
-    internal static Plan PlanBackup(string source)
+    internal static Plan PlanBackup(string source, string? database = null)
     {
+        if (database != null) IdentifierValidator.ValidateDatabaseName(database);
         var path = Path.GetFullPath(source);
         if (Directory.Exists(path))
         {
@@ -146,6 +147,9 @@ internal static class InfluxPortableImport
         foreach (var entry in root.GetProperty("files").EnumerateArray())
         {
             var db = RequiredString(entry, "database");
+            // Skip unselected archives before opening them. The chosen manifest and metadata
+            // still have to agree for every selected shard.
+            if (database != null && !string.Equals(db, database, StringComparison.Ordinal)) continue;
             var rp = RequiredString(entry, "policy");
             IdentifierValidator.ValidateDatabaseName(db);
             IdentifierValidator.ValidateRetentionPolicyName(rp);
@@ -167,7 +171,9 @@ internal static class InfluxPortableImport
             shards.Add(new Shard(db, rp, id, archive, size));
         }
         if (shards.Count == 0)
-            throw new InvalidDataException("no data shards were listed in this portable manifest");
+            throw new InvalidDataException(database == null
+                ? "no data shards were listed in this portable manifest"
+                : $"database '{database}' has no data shards in the selected portable manifest");
 
         // Process versions within a shard in the official export's filename order;
         // portable backups contain one archive per distinct shard.
