@@ -185,7 +185,7 @@ docker run -d --name miniinflux \
 ```
 
 - 容器在 Production 环境运行，必须显式配置认证。TLS 部署还须设置 `Tls__Enabled`、`Tls__CertPath` 和 `Tls__Password`，映射 HTTPS 端口（默认 `8087`）；镜像探针自动使用实际监听端口和协议。
-- 将卷挂载到 **`/app/data`，而非 `/app/data/instance`**。实际数据库在子目录 `instance`，待恢复目录和锁文件是它的同卷兄弟路径；重启切换时不重命名挂载点。自定义 `MINI_INFLUX_DATA` 时也要遵循这个布局，宿主机绑定目录须允许容器内的 `appuser` 写入。
+- 将卷挂载到 **`/app/data`，而非 `/app/data/instance`**。实际数据库在子目录 `instance`，待恢复目录和锁文件是它的同卷兄弟路径；重启切换时不重命名挂载点。自定义 `MINI_INFLUX_DATA` 时也要遵循这个布局，宿主机绑定目录须允许镜像内置的非 root `app` 用户写入。
 - 如果旧镜像把 `db`、`meta`、`wal` 直接写在卷根目录，新镜像会拒绝启动，避免误建空库。先停旧服务并保留整卷备份，再离线将数据库树移至同一卷的 `instance` 子目录，或将原生 MiniInflux 备份恢复到新卷。若有未应用的旧版恢复任务，先用原环境处理，不要直接搬动正在运行的卷。
 - 使用 `/admin/backup?path=名称` 和 `/admin/restore?path=名称`（POST，管理员认证）；恢复请求只暂存，随后重启容器完成切换。对已配置的 Docker 备份目录定期做离线副本。
 

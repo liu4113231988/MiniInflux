@@ -28,9 +28,7 @@ RUN dotnet publish MiniInflux/MiniInflux.csproj \
 FROM mcr.microsoft.com/dotnet/runtime-deps:10.0
 WORKDIR /app
 
-RUN adduser --disabled-password --gecos '' appuser \
-    && mkdir /app/data \
-    && chown -R appuser:appuser /app
+RUN mkdir /app/data && chown -R app:app /app
 
 # Mount the parent so the data directory and its restore siblings are on the same filesystem.
 ENV MINI_INFLUX_DATA=/app/data/instance
@@ -40,10 +38,10 @@ ENV DOTNET_ENVIRONMENT=Production
 EXPOSE 8086 8087
 VOLUME ["/app/data"]
 
-COPY --from=build --chown=appuser:appuser /app/publish/ ./
+COPY --from=build --chown=app:app /app/publish/ ./
 COPY --chmod=755 scripts/docker-entrypoint.sh ./
 
-USER appuser
+USER $APP_UID
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["./docker-entrypoint.sh", "--healthcheck"]
