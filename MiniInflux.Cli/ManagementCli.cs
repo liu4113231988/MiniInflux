@@ -79,7 +79,7 @@ public static class ManagementCli
             if (FlagOptions.Contains(arg))
                 continue;
 
-            if (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith("--", StringComparison.Ordinal))
             {
                 error = $"missing value for {arg}";
                 return false;
@@ -983,7 +983,7 @@ public static class ManagementCli
 
     private static int RunImport(string[] args, MiniInfluxOptions options, TextWriter output, TextWriter error)
     {
-        const string usage = "Usage: miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--dry-run]";
+        const string usage = "Usage: miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--db NAME] [--dry-run]";
         if (HasFlag(args, "--help") || HasFlag(args, "-h"))
         {
             output.WriteLine(usage);
@@ -1004,7 +1004,8 @@ public static class ManagementCli
         }
         try
         {
-            var result = InfluxPortableImport.Import(source, target, inspector, options, HasFlag(args, "--dry-run"));
+            var database = TryGetOption(args, "--db", out var name) ? name : null;
+            var result = InfluxPortableImport.Import(source, target, inspector, options, HasFlag(args, "--dry-run"), database);
             if (format == "json")
             {
                 using var bytes = new MemoryStream();
@@ -1015,6 +1016,7 @@ public static class ManagementCli
                     json.WriteString("Command", "import-influxdb-portable");
                     json.WriteString("Manifest", result.Manifest);
                     json.WriteString("DataPath", result.Data);
+                    if (database != null) json.WriteString("Database", database);
                     json.WriteNumber("Shards", result.Shards);
                     json.WriteNumber("FieldValues", result.FieldValues);
                     json.WriteBoolean("DryRun", result.DryRun);
@@ -1027,6 +1029,7 @@ public static class ManagementCli
                 output.WriteLine(result.DryRun ? "import verified (dry run; destination unchanged)" : "import complete");
                 output.WriteLine($"manifest={result.Manifest}");
                 output.WriteLine($"data_path={result.Data}");
+                if (database != null) output.WriteLine($"database={database}");
                 output.WriteLine($"shards={result.Shards}");
                 output.WriteLine($"field_values={result.FieldValues}");
             }
@@ -1107,7 +1110,7 @@ public static class ManagementCli
         output.WriteLine("    Prepare a backup at DIR for restore. The server must be restarted to apply.");
         output.WriteLine("    --dry-run validates the backup without preparing the restore.");
         output.WriteLine();
-        output.WriteLine("  miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--dry-run] [--format text|json]");
+        output.WriteLine("  miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--db NAME] [--dry-run] [--format text|json]");
         output.WriteLine("    Use the matching official InfluxDB 1.12 influx_inspect decoder; no InfluxDB server is required.");
         output.WriteLine("    Imports recorded data only. Dry run imports and validates in staging, then discards it.");
         return 0;
