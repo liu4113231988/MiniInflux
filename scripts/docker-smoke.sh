@@ -34,13 +34,15 @@ client() { curl -fsS --max-time 15 -u "admin:$Auth__Password" "$@"; }
 query() { client -G "$url/query" --data-urlencode db=smoke --data-urlencode epoch=ns --data-urlencode "q=$1"; }
 ts=1764762000000000123
 expect_point() {
-    query 'SELECT value FROM m' | python3 -c '
+    query 'SELECT value FROM m GROUP BY *' | python3 -c '
 import json, sys
-rows = json.load(sys.stdin)["results"][0]["series"][0]["values"]
-assert rows == [[int(sys.argv[1]), 42]], rows' "$ts"
+series = json.load(sys.stdin)["results"][0]["series"][0]
+assert series["tags"] == {"host": "a"}, series
+assert series["values"] == [[int(sys.argv[1]), 42]], series' "$ts"
 }
 write() { client "$url/write?db=smoke&precision=n" --data-binary "m,host=a value=${1}i ${ts}"; }
 
+echo "Checking WAL recovery after forced termination"
 write 42
 docker kill "$name" >/dev/null
 docker start "$name" >/dev/null
@@ -53,6 +55,7 @@ curl -sS --max-time 15 -u "admin:$Auth__Password" -G "$url/query" \
     --data-urlencode db=smoke --data-urlencode 'q=SELECT meen(value) FROM m' \
     | jq -e '(.error // .results[0].error) | contains("unsupported SELECT function: meen")'
 
+echo "Checking backup and restore in a named volume"
 client -XPOST "$url/admin/backup?path=initial" >/dev/null
 write 99
 client -XPOST "$url/admin/restore?path=initial" >/dev/null
@@ -61,6 +64,7 @@ wait_probe "$name"
 url="http://$(docker port "$name" 8086/tcp)"
 expect_point
 
+echo "Checking TLS health on a custom port"
 cert_password=$(openssl rand -hex 16)
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
     -keyout "$certs/key.pem" -out "$certs/cert.pem" >/dev/null 2>&1
