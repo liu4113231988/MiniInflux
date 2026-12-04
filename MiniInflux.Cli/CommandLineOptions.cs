@@ -14,6 +14,7 @@ public static class CommandLineOptions
             {
                 Fsync = ReadBool(args, "--wal-fsync", true),
                 FsyncIntervalMs = ReadInt(args, "--wal-fsync-interval-ms", 1_000),
+                SyncOnWrite = ReadBool(args, "--wal-sync-on-write", false),
                 MaxWalFileBytes = ReadLong(args, "--wal-max-file-bytes", 16 * 1024 * 1024)
             },
             Storage = new StorageOptions

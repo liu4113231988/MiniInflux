@@ -5,7 +5,6 @@ using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
-using static InfluxdbDataSync.FormMain;
 
 namespace InfluxdbDataSync
 {
@@ -17,10 +16,13 @@ namespace InfluxdbDataSync
 
 
         public InfluxDBService(string host, int port, string db, string user, string password, int writeBatchSize = 10000)
+            : this(host, port, db, user, password, writeBatchSize, new HttpClient { Timeout = TimeSpan.FromSeconds(60) })
         {
-            // 复用 HttpClient 以提高性能
-            _httpClient = new HttpClient();
-            _httpClient.Timeout = TimeSpan.FromSeconds(60); // 防止大查询超时
+        }
+
+        internal InfluxDBService(string host, int port, string db, string user, string password, int writeBatchSize, HttpClient client)
+        {
+            _httpClient = client;
             _db = db;
             _url = $"http://{host}:{port}";
             _username = user;
@@ -31,45 +33,33 @@ namespace InfluxdbDataSync
         /// <summary>
         /// [导出] 从 InfluxDB 1.7 获取数据，转为 LineProtocol 格式并 GZip 压缩存储
         /// </summary>
-        public async Task ExportToCompressedFileAsync(string measurement, string point, DateTime startTime, DateTime endTime, string outputFilePath, LogDelegate logDelegate)
+        public async Task ExportToCompressedFileAsync(string measurement, string point, DateTime startTime, DateTime endTime, string outputFilePath, Action<string> logDelegate)
         {
-            //  准备输出流 (File -> GZip -> StreamWriter)
-            using var fs = new FileStream(outputFilePath, FileMode.Create);
-            using var gzip = new GZipStream(fs, CompressionLevel.SmallestSize);
-            using var writer = new StreamWriter(gzip, Encoding.UTF8);
-
-            var currentTime = startTime;
-            while (currentTime < endTime)
+            var fieldTypes = await ReadFieldTypesAsync(measurement).ConfigureAwait(false);
+            var tempPath = outputFilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
             {
-                var nextTime = currentTime.AddHours(6);
-                if (nextTime > endTime) nextTime = endTime;
-
-                string timeFilter = $"time >= '{ToInfluxTime(currentTime)}' AND time < '{ToInfluxTime(nextTime)}'";
-
-                logDelegate($"正在查询 {currentTime:MM-dd HH:mm} -> {nextTime:MM-dd HH:mm}...");
-
-                // 构造 URL
-                string query = $"SELECT * FROM \"{EscapeInfluxIdentifier(measurement)}\" WHERE \"tag\"='{EscapeInfluxString(point)}' AND {timeFilter}";
-                string requestUrl = $"{_url.TrimEnd('/')}/query?db={_db}&epoch=ms&q={System.Net.WebUtility.UrlEncode(query)}";
-
-                using var request = new HttpRequestMessage(HttpMethod.Get, requestUrl);
-                if (!string.IsNullOrWhiteSpace(_username) || !string.IsNullOrWhiteSpace(_password))
+                using (var fs = new FileStream(tempPath, FileMode.CreateNew))
+                using (var gzip = new GZipStream(fs, CompressionLevel.SmallestSize))
+                using (var writer = new StreamWriter(gzip, new UTF8Encoding(false)))
                 {
-                    var authHeader = new System.Net.Http.Headers.AuthenticationHeaderValue(
-                     "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"{_username}:{_password}")));
-                    request.Headers.Authorization = authHeader;
+                    await writer.WriteLineAsync(MigrationLineProtocol.NanosecondArchive).ConfigureAwait(false);
+                    for (var current = startTime; current < endTime;)
+                    {
+                        var next = endTime - current > TimeSpan.FromHours(6) ? current.AddHours(6) : endTime;
+                        logDelegate($"正在查询 {current:MM-dd HH:mm} -> {next:MM-dd HH:mm}...");
+                        var filter = $"time >= '{ToInfluxTime(current)}' AND time < '{ToInfluxTime(next)}'";
+                        var query = $"SELECT * FROM \"{EscapeInfluxIdentifier(measurement)}\" WHERE \"tag\"='{EscapeInfluxString(point)}' AND {filter} GROUP BY *";
+                        var results = await ReadQueryAsync(query).ConfigureAwait(false);
+                        await writer.WriteAsync(MigrationLineProtocol.ConvertPoints(measurement, results, fieldTypes)).ConfigureAwait(false);
+                        current = next;
+                    }
                 }
-
-                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
-                response.EnsureSuccessStatusCode();
-
-                // 读取响应并解析
-                var jsonString = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                var results = JObject.Parse(jsonString)["results"];
-                if (results != null)
-                    await writer.WriteAsync(await Task.Run(() => ProcessData(measurement, results, 0)).ConfigureAwait(false)).ConfigureAwait(false);
-                await writer.FlushAsync().ConfigureAwait(false);
-                currentTime = nextTime;
+                File.Move(tempPath, outputFilePath, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(tempPath)) File.Delete(tempPath);
             }
             logDelegate("导出完成。");
         }
@@ -77,7 +67,7 @@ namespace InfluxdbDataSync
         /// <summary>
         /// [导入] 读取压缩文件并批量写入目标 InfluxDB 1.7
         /// </summary>
-        public async Task ImportFromCompressedFileAsync(string inputFilePath, LogDelegate logDelegate)
+        public async Task ImportFromCompressedFileAsync(string inputFilePath, Action<string> logDelegate)
         {
 
             logDelegate("开始读取文件并写入...");
@@ -86,26 +76,37 @@ namespace InfluxdbDataSync
             using var reader = new StreamReader(gzip, Encoding.UTF8);
 
             string? line;
+            var precision = "ms"; // Unmarked archives created by older versions used milliseconds.
+            var firstLine = true;
             long count = 0;
             var pointData = new StringBuilder();
             while ((line = await reader.ReadLineAsync()) != null)
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
+                if (firstLine && line.StartsWith(MigrationLineProtocol.ArchiveMarker, StringComparison.Ordinal))
+                {
+                    if (line != MigrationLineProtocol.NanosecondArchive)
+                        throw new InvalidDataException("不支持的迁移文件时间精度");
+                    precision = "n";
+                    firstLine = false;
+                    continue;
+                }
+                firstLine = false;
+                if (line.StartsWith('#')) continue;
                 pointData.Append(line + "\n");
                 count++;
                 if (count % _writeBatchSize == 0)
                 {
                     logDelegate($"已读取并排队 {count} 条数据...");
-                    await WritePointsAsync(pointData.ToString());
+                    await WritePointsAsync(pointData.ToString(), precision: precision);
                     pointData.Clear();
                 }
             }
             if (pointData.Length > 0)
             {
-                await WritePointsAsync(pointData.ToString());
+                await WritePointsAsync(pointData.ToString(), precision: precision);
                 pointData.Clear();
             }
-            // Dispose 会触发 Flush，确保所有数据写入
             logDelegate($"导入成功！共处理 {count} 条数据。");
         }
 
@@ -121,7 +122,10 @@ namespace InfluxdbDataSync
             await WritePointsAsync(content.ToString());
         }
 
-        public async Task WritePointsAsync(string content, CancellationToken cancellationToken = default)
+        public async Task WritePointsAsync(string content, CancellationToken cancellationToken = default, bool nanoseconds = false) =>
+            await WritePointsAsync(content, nanoseconds ? "n" : "ms", cancellationToken);
+
+        private async Task WritePointsAsync(string content, string precision, CancellationToken cancellationToken = default)
         {
             using var reader = new StringReader(content);
             var batch = new StringBuilder();
@@ -131,23 +135,23 @@ namespace InfluxdbDataSync
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 batch.AppendLine(line);
                 if (++count < _writeBatchSize) continue;
-                await PostLineProtocolAsync(batch.ToString(), cancellationToken);
+                await PostLineProtocolAsync(batch.ToString(), precision, cancellationToken);
                 batch.Clear();
                 count = 0;
             }
 
             if (batch.Length > 0)
-                await PostLineProtocolAsync(batch.ToString(), cancellationToken);
+                await PostLineProtocolAsync(batch.ToString(), precision, cancellationToken);
         }
 
-        private async Task PostLineProtocolAsync(string content, CancellationToken cancellationToken)
+        private async Task PostLineProtocolAsync(string content, string precision, CancellationToken cancellationToken)
         {
             string? error = null;
             for (int attempt = 0; attempt < 3; attempt++)
             {
                 try
                 {
-                    using var request = new HttpRequestMessage(HttpMethod.Post, $"{_url}/write?db={Uri.EscapeDataString(_db)}&precision=ms")
+                    using var request = new HttpRequestMessage(HttpMethod.Post, $"{_url}/write?db={Uri.EscapeDataString(_db)}&precision={precision}")
                     {
                         Content = new StringContent(content, Encoding.UTF8)
                     };
@@ -173,23 +177,10 @@ namespace InfluxdbDataSync
             throw new InvalidOperationException($"写入 MiniInflux 失败（已重试 3 次）: {error}");
         }
 
-        // --- 辅助方法：Line Protocol 转义规则 ---
-        // Tag keys/values, Measurement: 转义逗号, 等号, 空格
-        private string EscapeKey(string val)
-        {
-            return val.Replace("\\", "\\\\").Replace(",", "\\,").Replace("=", "\\=").Replace(" ", "\\ ");
-        }
-
-        // String Field values: 转义双引号
-        private string EscapeString(string val)
-        {
-            return val.Replace("\\", "\\\\").Replace("\"", "\\\"");
-        }
-
         /// <summary>
         /// 测试InfluxDB连接（Ping）
         /// </summary>
-        public async Task<bool> TestInfluxConnection(LogDelegate log, CancellationToken cancellationToken = default)
+        public async Task<bool> TestInfluxConnection(Action<string> log, CancellationToken cancellationToken = default)
         {
             try
             {
@@ -265,170 +256,64 @@ namespace InfluxdbDataSync
         /// <summary>
         /// 从远程InfluxDB查询数据（通过API）
         /// </summary>
-        public async Task<string> QueryRemoteData(string sourceMeasurement, string targetMeasurement, string? tag, DateTime start, DateTime end, LogDelegate logDelegate, int sampleIntervalSeconds, CancellationToken cancellationToken = default)
+        public async Task<string> QueryRemoteData(string sourceMeasurement, string targetMeasurement, string? tag, DateTime start, DateTime end, Action<string> logDelegate, int sampleIntervalSeconds, CancellationToken cancellationToken = default)
         {
             try
             {
-
-                string timeFilter = $"time >= '{ToInfluxTime(start)}' AND time < '{ToInfluxTime(end)}'";
-                string tagFilter = string.IsNullOrWhiteSpace(tag) ? "" : $" AND \"tag\"='{EscapeInfluxString(tag)}'";
-                string query = sampleIntervalSeconds > 0
-                    ? $"SELECT LAST(\"value\") AS \"value\" FROM \"{EscapeInfluxIdentifier(sourceMeasurement)}\" WHERE {timeFilter}{tagFilter} GROUP BY time({sampleIntervalSeconds}s), \"tag\" fill(none)"
-                    : $"SELECT * FROM \"{EscapeInfluxIdentifier(sourceMeasurement)}\" WHERE {timeFilter}{tagFilter}";
-
-                string url = $"{_url.TrimEnd('/')}/query?db={Uri.EscapeDataString(_db)}&q={Uri.EscapeDataString(query)}&epoch=ms";
-
-                using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                AddAuthHeader(request, _username, _password);
-
+                var fieldTypes = await ReadFieldTypesAsync(sourceMeasurement, sampleIntervalSeconds > 0 ? "value" : null, cancellationToken)
+                    .ConfigureAwait(false);
+                var timeFilter = $"time >= '{ToInfluxTime(start)}' AND time < '{ToInfluxTime(end)}'";
+                var tagFilter = string.IsNullOrWhiteSpace(tag) ? "" : $" AND \"tag\"='{EscapeInfluxString(tag)}'";
+                var measurement = EscapeInfluxIdentifier(sourceMeasurement);
+                var query = sampleIntervalSeconds > 0
+                    ? $"SELECT LAST(\"value\") AS \"value\" FROM \"{measurement}\" WHERE {timeFilter}{tagFilter} GROUP BY time({sampleIntervalSeconds}s), * fill(none)"
+                    : $"SELECT * FROM \"{measurement}\" WHERE {timeFilter}{tagFilter} GROUP BY *";
                 logDelegate($"查询: {query}");
-
-                using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-                if (response.IsSuccessStatusCode)
-                {
-                    string content = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                    var root = JObject.Parse(content);
-
-                    // 检查 InfluxDB 是否返回了查询错误（在 results 数组中）
-                    var firstResult = root["results"]?.FirstOrDefault();
-                    if (firstResult?["error"] != null)
-                    {
-                        string errorMsg = firstResult["error"]?.ToString() ?? "未知错误";
-                        throw new InvalidOperationException($"InfluxDB 查询错误: {errorMsg}");
-                    }
-                    var result = root["results"];
-
-                    return result == null ? "" : await Task.Run(() => ProcessData(targetMeasurement, result, 0, cancellationToken), cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    string error = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                    throw new HttpRequestException($"查询失败: {response.StatusCode} - {error}");
-                }
+                var result = await ReadQueryAsync(query, cancellationToken).ConfigureAwait(false);
+                return MigrationLineProtocol.ConvertPoints(targetMeasurement, result, fieldTypes, cancellationToken);
             }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 logDelegate($"查询数据异常: {ex.Message}");
                 throw;
             }
         }
 
-
-        private string ProcessData(string measurementName, JToken results, int sampleIntervalSeconds, CancellationToken cancellationToken = default)
+        private async Task<Dictionary<string, string>> ReadFieldTypesAsync(string measurement, string? onlyField = null,
+            CancellationToken cancellationToken = default)
         {
-            StringBuilder sb = new StringBuilder();
-            foreach (var result in results)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var seriesList = result["series"];
-                if (seriesList == null) continue;
-
-                foreach (var series in seriesList)
-                {
-                    // 1. 处理 Tags (Series 级别的 Tags)
-                    StringBuilder sbTags = new StringBuilder();
-                    bool hasSeriesTag = false;
-                    if (series["tags"] is JObject tags)
-                    {
-                        foreach (var tag in tags.Properties())
-                        {
-                            // LineProtocol: ,tagKey=tagValue
-                            sbTags.Append($",{EscapeKey(tag.Name)}={EscapeKey(tag.Value.ToString())}");
-                            if (tag.Name.Equals("tag", StringComparison.Ordinal)) hasSeriesTag = true;
-                        }
-                    }
-
-                    // 2. 获取列定义
-                    var columns = series["columns"]?.ToObject<List<string>>();
-                    var values = series["values"]; // 这是一个数组的数组
-                    if (columns == null || values == null) continue;
-                    int timeIndex = columns.IndexOf("time");
-                    if (timeIndex < 0) continue;
-
-                    long? lastBucket = null;
-                    JToken? sampledRow = null;
-                    foreach (var row in values)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        if (sampleIntervalSeconds <= 0)
-                        {
-                            AppendLineProtocol(sb, measurementName, sbTags, hasSeriesTag, columns, timeIndex, row);
-                            continue;
-                        }
-
-                        var timeValue = row[timeIndex];
-                        if (timeValue == null) continue;
-                        long bucket = Convert.ToInt64(timeValue) / (sampleIntervalSeconds * 1000L);
-                        if (lastBucket == bucket)
-                        {
-                            sampledRow = row;
-                            continue;
-                        }
-
-                        if (sampledRow != null)
-                            AppendLineProtocol(sb, measurementName, sbTags, hasSeriesTag, columns, timeIndex, sampledRow);
-                        lastBucket = bucket;
-                        sampledRow = row;
-                    }
-
-                    if (sampledRow != null)
-                        AppendLineProtocol(sb, measurementName, sbTags, hasSeriesTag, columns, timeIndex, sampledRow);
-                }
-            }
-            return sb.ToString();
+            var results = await ReadQueryAsync($"SHOW FIELD KEYS FROM \"{EscapeInfluxIdentifier(measurement)}\"", cancellationToken)
+                .ConfigureAwait(false);
+            return MigrationLineProtocol.ReadFieldTypes(results, onlyField);
         }
 
-        private void AppendLineProtocol(StringBuilder output, string measurementName, StringBuilder seriesTags, bool hasSeriesTag, List<string> columns, int timeIndex, JToken row)
+        private async Task<JArray> ReadQueryAsync(string query, CancellationToken cancellationToken = default)
         {
-            var timestamp = row[timeIndex];
-            if (timestamp == null) return;
-            var tags = new StringBuilder(seriesTags.ToString());
-            var fields = new StringBuilder();
-            for (int i = 0; i < columns.Count; i++)
-            {
-                var value = row[i];
-                if (i == timeIndex || value == null || value.Type == JTokenType.Null) continue;
-                if (columns[i].Equals("tag", StringComparison.Ordinal))
-                {
-                    if (!hasSeriesTag) tags.Append(",tag=").Append(EscapeKey(value.ToString()));
-                    continue;
-                }
-                if (fields.Length > 0) fields.Append(',');
-                fields.Append(EscapeKey(columns[i])).Append('=').Append(FormatFieldValue(value));
-            }
-
-            if (fields.Length > 0)
-                output.Append(EscapeKey(measurementName)).Append(tags).Append(' ').Append(fields).Append(' ').Append(timestamp).Append('\n');
+            var url = $"{_url}/query?db={Uri.EscapeDataString(_db)}&q={Uri.EscapeDataString(query)}&epoch=ns";
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            AddAuthHeader(request, _username, _password);
+            using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            var content = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+                throw new HttpRequestException($"查询失败: {response.StatusCode} - {content}");
+            return MigrationLineProtocol.ReadResults(content);
         }
-
-        private string FormatFieldValue(JToken value) => value.Type switch
-        {
-            JTokenType.String => $"\"{EscapeString(value.ToString())}\"",
-            JTokenType.Integer => Convert.ToString(value.Value<long>(), System.Globalization.CultureInfo.InvariantCulture)!,
-            JTokenType.Float => Convert.ToString(value.Value<object>(), System.Globalization.CultureInfo.InvariantCulture)!,
-            JTokenType.Boolean => value.ToString().ToLowerInvariant(),
-            _ => $"\"{EscapeString(value.ToString())}\""
-        };
 
         private string EscapeInfluxIdentifier(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"");
 
         private string EscapeInfluxString(string value) => value.Replace("\\", "\\\\").Replace("'", "\\'");
 
-        private static string ToInfluxTime(DateTime value) => new DateTimeOffset(value).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ");
+        private static string ToInfluxTime(DateTime value) => new DateTimeOffset(value).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffffff'Z'", System.Globalization.CultureInfo.InvariantCulture);
 
         /// <summary>
         /// 检查并创建本地数据库
         /// </summary>
-        public async Task<bool> EnsureLocalDatabaseExists(LogDelegate log, CancellationToken cancellationToken = default)
+        public async Task<bool> EnsureLocalDatabaseExists(Action<string> log, CancellationToken cancellationToken = default)
         {
             try
             {
                 string url = $"{_url}/query";
-                string query = $"CREATE DATABASE IF NOT EXISTS {_db}";
+                string query = $"CREATE DATABASE \"{EscapeInfluxIdentifier(_db)}\"";
                 string requestUrl = $"{url}?q={Uri.EscapeDataString(query)}";
 
                 using var request = new HttpRequestMessage(HttpMethod.Post, requestUrl);
@@ -437,6 +322,7 @@ namespace InfluxdbDataSync
                 using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
                 if (response.IsSuccessStatusCode)
                 {
+                    MigrationLineProtocol.ReadResults(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
                     log($"本地数据库 {_db} 检查/创建成功");
                     return true;
                 }

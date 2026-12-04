@@ -1060,7 +1060,8 @@ public static class ManagementCli
             flushIntervalMs: 0,
             maxBufferPoints: options.Storage.MaxBufferPoints,
             maxBufferBytes: options.Storage.MaxBufferBytes,
-            compactionIntervalMs: 0);
+            compactionIntervalMs: 0,
+            walSyncOnWrite: options.Wal.SyncOnWrite);
 
     private static string ResolveDataPath(string[] args, MiniInfluxOptions options) =>
         TryGetOption(args, "--data", out var dataPath) ? dataPath : options.DataPath;

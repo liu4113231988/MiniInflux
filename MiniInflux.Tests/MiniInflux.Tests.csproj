@@ -11,12 +11,17 @@
     <PackageReference Include="coverlet.collector" Version="6.0.4" />
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.12" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
   </ItemGroup>
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <!-- Test the migrator's transport and codec on Linux without loading WinForms. -->
+    <Compile Include="../InfluxMigrator/InfluxDBService.cs" Link="Migration/InfluxDBService.cs" />
+    <Compile Include="../InfluxMigrator/MigrationLineProtocol.cs" Link="Migration/MigrationLineProtocol.cs" />
+    <Compile Include="../InfluxMigrator/TagData.cs" Link="Migration/TagData.cs" />
     <Compile Include="..\scripts\HttpWriteBenchmark.cs" Link="HttpWriteBenchmark.cs" />
   </ItemGroup>
 

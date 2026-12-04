@@ -266,7 +266,7 @@ namespace InfluxdbDataSync
                         if (!string.IsNullOrEmpty(queryResult))
                         {
                             AddLog("----- 查询成功，开始写入 -----");
-                            await localInfluxService.WritePointsAsync(queryResult, cancellationToken);
+                            await localInfluxService.WritePointsAsync(queryResult, cancellationToken, nanoseconds: true);
                         }
                         else
                         {

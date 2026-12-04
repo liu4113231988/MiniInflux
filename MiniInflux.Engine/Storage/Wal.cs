@@ -17,6 +17,7 @@ public sealed class WalManager : IDisposable
     private readonly long _maxFileBytes;
     private readonly bool _fsync;
     private readonly int _fsyncIntervalMs;
+    private readonly bool _syncOnWrite;
     private readonly StorageHealth _health;
     private readonly object _lock = new();
     private FileStream? _currentStream;
@@ -29,18 +30,19 @@ public sealed class WalManager : IDisposable
     // 优化的批量提交参数
 
     public WalManager(string walDir, long maxFileBytes = 16 * 1024 * 1024, bool fsync = true, int fsyncIntervalMs = 1000,
-        StorageHealth? health = null)
+        StorageHealth? health = null, bool syncOnWrite = false)
     {
         _walDir = walDir;
         _maxFileBytes = maxFileBytes;
         _fsync = fsync;
+        _syncOnWrite = syncOnWrite;
         _fsyncIntervalMs = fsyncIntervalMs;
         _health = health ?? new StorageHealth();
         Directory.CreateDirectory(walDir);
         LoadCheckpoint();
         RepairTruncatedTails();
         OpenOrCreateCurrentFile();
-        if (_fsync && _fsyncIntervalMs > 0)
+        if (_fsync && !_syncOnWrite && _fsyncIntervalMs > 0)
             _fsyncTimer = new Timer(_ => FlushToDisk(), null, _fsyncIntervalMs, _fsyncIntervalMs);
     }
 
@@ -195,6 +197,8 @@ public sealed class WalManager : IDisposable
 
                 if (_currentFileSize >= _maxFileBytes)
                     RotateLocked();
+                else if (_syncOnWrite)
+                    FlushCurrentToDisk();
 
                 // A successful append is itself proof the write path works again, so it unlatches
                 // the health gate in every fsync mode (with fsync on, this is the only self-heal
@@ -240,6 +244,8 @@ public sealed class WalManager : IDisposable
 
                 if (_currentFileSize >= _maxFileBytes)
                     RotateLocked();
+                else if (_syncOnWrite)
+                    FlushCurrentToDisk();
 
                 _health.RecordWriteSuccess();
             }

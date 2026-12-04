@@ -76,6 +76,7 @@ public sealed class MiniInfluxOptions
             {
                 Fsync = ReadBool(config, true, "Wal:Fsync"),
                 FsyncIntervalMs = ReadInt(config, 1000, "Wal:FsyncIntervalMs"),
+                SyncOnWrite = ReadBool(config, false, "Wal:SyncOnWrite"),
                 MaxWalFileBytes = ReadLong(config, 16 * 1024 * 1024, "Wal:MaxWalFileBytes")
             },
             Write = new WriteOptions
@@ -273,6 +274,7 @@ public sealed class WalOptions
 {
     public bool Fsync { get; init; } = true;
     public int FsyncIntervalMs { get; init; } = 1000;
+    public bool SyncOnWrite { get; init; }
     public long MaxWalFileBytes { get; init; } = 16 * 1024 * 1024;
 }
 

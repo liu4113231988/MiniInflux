@@ -131,7 +131,8 @@ public class TsdbEngine : IDisposable
         long compactionMaxWriteBytesPerSecond = 0,
         long minFreeDiskBytes = 0,
         int lastValueCacheMaxEntries = 0,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        bool walSyncOnWrite = false)
     {
         _root = rootPath; _threshold = flushThreshold; _maxSeriesPerDb = maxSeriesPerDb; _maxBufferPoints = maxBufferPoints; _maxBufferBytes = maxBufferBytes;
         _lastValueCache = new LastValueCache(lastValueCacheMaxEntries);
@@ -151,7 +152,7 @@ public class TsdbEngine : IDisposable
         _segmentFillRatio = segmentFillRatio is > 0 and <= 1 ? segmentFillRatio : 0.5;
         _flushColdTicks = TimeSpan.FromMilliseconds(Math.Max(0, flushColdDurationMs)).Ticks;
         Directory.CreateDirectory(_root);
-        _wal = new WalManager(Path.Combine(_root, "wal"), maxWalFileBytes, walFsync, walFsyncIntervalMs, _health);
+        _wal = new WalManager(Path.Combine(_root, "wal"), maxWalFileBytes, walFsync, walFsyncIntervalMs, _health, walSyncOnWrite);
         _manifest = new Manifest(_root, logger);
         _schema = new SchemaRegistry(_root, maxFieldsPerMeasurement);
         _shards = new ShardManager(_root, _manifest);

@@ -3,14 +3,24 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 
-COPY NuGet.Config MiniInflux.slnx ./
+# Native AOT needs the platform linker, clang, and zlib headers.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends clang zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY NuGet.Config ./
 COPY MiniInflux/MiniInflux.csproj MiniInflux/
-RUN dotnet restore MiniInflux/MiniInflux.csproj -r linux-x64
+COPY MiniInflux.Engine/MiniInflux.Engine.csproj MiniInflux.Engine/
+ARG TARGETARCH
+RUN case "$TARGETARCH" in amd64) rid=linux-x64 ;; arm64) rid=linux-arm64 ;; *) exit 1 ;; esac \
+    && printf '%s' "$rid" > /tmp/mini-rid \
+    && dotnet restore MiniInflux/MiniInflux.csproj -r "$rid"
 
 COPY MiniInflux/ MiniInflux/
+COPY MiniInflux.Engine/ MiniInflux.Engine/
 RUN dotnet publish MiniInflux/MiniInflux.csproj \
     -c Release \
-    -r linux-x64 \
+    -r "$(cat /tmp/mini-rid)" \
     --self-contained true \
     --no-restore \
     -o /app/publish
@@ -18,15 +28,12 @@ RUN dotnet publish MiniInflux/MiniInflux.csproj \
 FROM mcr.microsoft.com/dotnet/runtime-deps:10.0
 WORKDIR /app
 
-# curl is required for HEALTHCHECK against /health
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
 RUN adduser --disabled-password --gecos '' appuser \
+    && mkdir /app/data \
     && chown -R appuser:appuser /app
 
-ENV MINI_INFLUX_DATA=/app/data
+# Mount the parent so the data directory and its restore siblings are on the same filesystem.
+ENV MINI_INFLUX_DATA=/app/data/instance
 ENV DOTNET_RUNNING_IN_CONTAINER=true
 ENV DOTNET_ENVIRONMENT=Production
 
@@ -34,10 +41,11 @@ EXPOSE 8086 8087
 VOLUME ["/app/data"]
 
 COPY --from=build --chown=appuser:appuser /app/publish/ ./
+COPY --chmod=755 scripts/docker-entrypoint.sh ./
 
 USER appuser
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -sf http://localhost:8086/health || exit 1
+    CMD ["./docker-entrypoint.sh", "--healthcheck"]
 
-ENTRYPOINT ["./MiniInflux"]
+ENTRYPOINT ["./docker-entrypoint.sh"]

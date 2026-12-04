@@ -14,7 +14,8 @@ public sealed class DataDirectoryLock : IDisposable
     public static DataDirectoryLock Acquire(string dataPath)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataPath));
-        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(Path.GetDirectoryName(root)
+            ?? throw new ArgumentException("data directory cannot be a filesystem root", nameof(dataPath)));
 
         // Keep the lock next to (not inside) the data directory. Backup/restore move or copy the
         // data tree, and Windows refuses those operations while an open handle lives under it.

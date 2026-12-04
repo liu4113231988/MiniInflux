@@ -117,7 +117,8 @@ MiniInflux is usable as an InfluxDB 1.x compatible subset for small single-node 
   - 采样/排名函数：`top,bottom,sample`
   - 已支持 `GROUP BY time(...)`、`GROUP BY tag`、`GROUP BY time(...),tag`
   - 已支持 `GROUP BY time(1h, 30m)` bucket 偏移与 `GROUP BY time(1h) tz('Asia/Shanghai')` 时区输出（负偏移亦可）
-  - `FROM m1,m2`、`FROM /regex/`、`HOLT_WINTERS`、`HOLT_WINTERS_WITH_MONTHLY`、`HISTOGRAM` 及嵌套聚合会明确返回“不支持”，不再静默返回空结果
+  - `HOLT_WINTERS` / `HOLT_WINTERS_WITH_MONTHLY` 提供基础序列预测；`HISTOGRAM(field, bound)` 返回小于或等于边界的数值计数，不是完整分桶直方图。
+  - `FROM m1,m2`、`FROM /regex/`、嵌套聚合及未知函数（例如误写 `MEEN`）返回明确查询错误，不返回伪正常的空值。
   - 已支持 `GROUP BY *`，用于在 `SELECT INTO` / Continuous Query 中保留源 tags
   - 已支持 `fill(none|null|previous|linear|zero)`、`ORDER BY time DESC`、`SLIMIT`、`SOFFSET`
   - 已支持 `AS` 别名（`SELECT mean(value) AS m FROM cpu`）；`time = X` 相等过滤（min=max 区间）
@@ -171,6 +172,26 @@ miniinfluxctl inspect manifest --data ./data
 除 `help` 外，CLI 会独占锁定数据目录；执行离线检查、修复、压缩、备份或恢复前应先停止服务端，避免与 WAL 或段文件写入并发。
 
 仓库内提交的 [`appsettings.json`](../MiniInflux/appsettings.json) 不含可用密码，且默认关闭认证；认证或 TLS 关闭时启动会输出 Warning。对外暴露前请通过环境变量或 secret 文件启用认证与 TLS。
+
+## Docker 部署与恢复
+
+```bash
+docker build -t miniinflux:local .
+export Auth__Password='<设置一个独立的强密码>'
+docker run -d --name miniinflux \
+  -p 127.0.0.1:8086:8086 -v miniinflux-data:/app/data \
+  -e Auth__Enabled=true -e Auth__Password -e Wal__SyncOnWrite=true \
+  -e Data__BackupDir=/app/data/backups miniinflux:local
+```
+
+- 容器在 Production 环境运行，必须显式配置认证。TLS 部署还须设置 `Tls__Enabled`、`Tls__CertPath` 和 `Tls__Password`，映射 HTTPS 端口（默认 `8087`）；镜像探针自动使用实际监听端口和协议。
+- 将卷挂载到 **`/app/data`，而非 `/app/data/instance`**。实际数据库在子目录 `instance`，待恢复目录和锁文件是它的同卷兄弟路径；重启切换时不重命名挂载点。自定义 `MINI_INFLUX_DATA` 时也要遵循这个布局，宿主机绑定目录须允许容器内的 `appuser` 写入。
+- 如果旧镜像把 `db`、`meta`、`wal` 直接写在卷根目录，新镜像会拒绝启动，避免误建空库。先停旧服务并保留整卷备份，再离线将数据库树移至同一卷的 `instance` 子目录，或将原生 MiniInflux 备份恢复到新卷。若有未应用的旧版恢复任务，先用原环境处理，不要直接搬动正在运行的卷。
+- 使用 `/admin/backup?path=名称` 和 `/admin/restore?path=名称`（POST，管理员认证）；恢复请求只暂存，随后重启容器完成切换。对已配置的 Docker 备份目录定期做离线副本。
+
+## 从 InfluxDB 1.x 迁移
+
+`InfluxMigrator` 通过 InfluxDB 1.x HTTP API 查询并传输数据，不直接读取 `influxd backup -portable`。已有 portable 备份应先还原到兼容的 InfluxDB 实例。原始导出保留纳秒时间戳和系列标签，按源库字段类型编码；降采样模式按时间桶有意改写时间戳。同一字段存在多种类型或无符号整型等不兼容类型时会报错，不会静默转换。旧版无精度标记的 gzip 文件仍按毫秒导入，其中已经丢失的精度或类型只能从原库重新导出。生产迁移先用小批数据核对源目标行数、标签、时间戳和字段类型。
 
 ## 查询、写入与调度能力
 
@@ -234,6 +255,7 @@ miniinfluxctl inspect manifest --data ./data
   "Wal": {
     "Fsync": true,
     "FsyncIntervalMs": 1000,
+    "SyncOnWrite": false,
     "MaxWalFileBytes": 16777216
   },
   "Write": {
@@ -320,8 +342,9 @@ miniinfluxctl inspect manifest --data ./data
 - `Storage.LastValueCacheMaxEntries`：last-value 缓存的最大条目数
 - `Storage.FlushColdDurationMs`：低于 `FlushThreshold` 的缓冲数据连续无写入多久后生成 segment；默认 10 分钟，期间数据已由 WAL 持久化且查询可见
 - `Storage.CompactionTargetBytes`：分层压缩每批目标大小；默认 512 MiB，用于减少小 segment 数量，并受单个 shard 实际数据量限制
-- `Wal.Fsync`：启用 WAL 定时刷盘。写入确认不等待 fsync；小记录可能仍在 FileStream 的进程缓冲中，因此进程崩溃也可能丢失已确认写入，断电/系统崩溃还可能丢失操作系统缓存中的数据。本实现不提供 durable ACK；缩短周期只能减少通常的暴露时间，不能保证每次确认已持久化。
-- `Wal.FsyncIntervalMs`：WAL fsync 定时器周期，默认 `1000`；定时器调度不是严格的数据丢失时间上限。设为 `0` 会停用定时刷盘，只在轮转（包括回收当前 WAL 的 checkpoint）及正常关闭时刷盘。
+- `Wal.Fsync`：是否启用 WAL 定时刷盘（`SyncOnWrite=false` 时生效）。默认写入确认不等待 fsync，进程或系统崩溃可能丢失已确认的写入。
+- `Wal.SyncOnWrite`：启用后，写入队列在确认成功前等待该 WAL 批次执行 `Flush(true)`，代替定时刷盘。建议不接受已确认写入在进程崩溃时丢失的场景设置 `Wal__SyncOnWrite=true`，并对实际卷测试写入延迟和吞吐。该选项不提供副本，也不承诺所有文件系统、卷或硬件在断电后都能恢复。
+- `Wal.FsyncIntervalMs`：WAL fsync 定时器周期，默认 `1000`；仅在定时刷盘模式生效，调度周期不是严格的数据丢失时间上限。设为 `0` 会停用定时刷盘，只在轮转（包括回收当前 WAL 的 checkpoint）及正常关闭时刷盘。
 - `Wal.MaxWalFileBytes`：单个 WAL 文件轮转阈值，默认 16 MiB；checkpoint 之前的旧 WAL 文件会被删除
 
 环境变量兼容：
@@ -562,7 +585,7 @@ dotnet run -- restore --data ./data --path ./backup
 - `backup verify` 会离线校验备份元数据、文件长度和 SHA256。
 - `backup` / `restore` 使用带元数据校验的备份恢复流程。注意两条路径语义不同：HTTP 在线备份（`/admin/backup`）会 flush + WAL checkpoint 并暂停 compaction/shard 过期后拷贝；CLI `backup` 是离线路径（先恢复+flush 再释放引擎独占锁），执行前应已停止服务端。
 - 除 `benchmark` 支持 `text/json/prometheus` 外，其余管理 CLI 也已支持稳定的 `--format json` 输出，便于脚本消费；所有顶层 JSON 结果当前都带 `SchemaVersion=1`；`repair`、`compact`、`restore` 同时支持 `--dry-run`。
-- CLI 不读取 `appsettings.json` 或环境变量。通过 `--data PATH` 指定目标数据目录；`repair` 与 `compact` 如需匹配服务端的离线引擎设置，可传入 `--flush-threshold`、`--wal-fsync`、`--wal-fsync-interval-ms`、`--wal-max-file-bytes`、`--storage-max-series-per-database`、`--storage-max-fields-per-measurement`、`--storage-max-buffer-points` 和 `--storage-max-buffer-bytes`。CLI 会先锁定 `--data` 指定的目录，再执行命令。
+- CLI 不读取 `appsettings.json` 或环境变量。通过 `--data PATH` 指定目标数据目录；`repair` 与 `compact` 如需匹配服务端的离线引擎设置，可传入 `--flush-threshold`、`--wal-fsync`、`--wal-fsync-interval-ms`、`--wal-sync-on-write`、`--wal-max-file-bytes`、`--storage-max-series-per-database`、`--storage-max-fields-per-measurement`、`--storage-max-buffer-points` 和 `--storage-max-buffer-bytes`。CLI 会先锁定 `--data` 指定的目录，再执行命令。
 
 ## Benchmark 输出重点
 

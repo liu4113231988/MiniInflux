@@ -31,6 +31,7 @@ public static class BackupManager
         if (!Directory.Exists(backupPath))
             throw new DirectoryNotFoundException("backup path does not exist");
 
+        dataRoot = NormalizeDataRoot(dataRoot);
         ValidateBackup(backupPath);
 
         var pending = dataRoot + ".restore-pending";
@@ -42,12 +43,17 @@ public static class BackupManager
 
     public static void ApplyPendingRestore(string dataRoot)
     {
+        dataRoot = NormalizeDataRoot(dataRoot);
         var pending = dataRoot + ".restore-pending";
+        var previous = dataRoot + ".restore-previous";
+
+        // If a prior swap stopped after the first rename, recover the old tree before touching
+        // the pending backup. In particular, an invalid/missing pending tree must not strand it.
+        if (!Directory.Exists(dataRoot) && Directory.Exists(previous))
+            Directory.Move(previous, dataRoot);
         if (!Directory.Exists(pending)) return;
 
         ValidateBackup(pending);
-
-        var previous = dataRoot + ".restore-previous";
         if (Directory.Exists(previous)) Directory.Delete(previous, recursive: true);
 
         try
@@ -55,7 +61,6 @@ public static class BackupManager
             if (Directory.Exists(dataRoot))
                 Directory.Move(dataRoot, previous);
             Directory.Move(pending, dataRoot);
-            if (Directory.Exists(previous)) Directory.Delete(previous, recursive: true);
         }
         catch
         {
@@ -63,7 +68,12 @@ public static class BackupManager
                 Directory.Move(previous, dataRoot);
             throw;
         }
+
+        if (Directory.Exists(previous)) Directory.Delete(previous, recursive: true);
     }
+
+    private static string NormalizeDataRoot(string path) =>
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
     public static void ValidateBackup(string backupPath)
     {

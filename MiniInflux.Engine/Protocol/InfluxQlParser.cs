@@ -1010,7 +1010,16 @@ public static class InfluxQlParser
                 var f = x[..p].Trim().ToLowerInvariant();
                 var inner = x[(p + 1)..^1].Trim();
 
-                // Holt-Winters / histogram are implemented below; no longer rejected here.
+                if (f is not ("count" or "distinct" or "sum" or "mean" or "min" or "max"
+                    or "first" or "last" or "mode" or "spread" or "stddev" or "median" or "percentile"
+                    or "derivative" or "non_negative_derivative" or "difference" or "non_negative_difference"
+                    or "abs" or "ceil" or "floor" or "round" or "sqrt" or "exp" or "log" or "log2" or "ln"
+                    or "sin" or "cos" or "tan" or "atan2" or "cumulative_sum" or "moving_average"
+                    or "integral" or "top" or "bottom" or "sample" or "elapsed"
+                    or "holt_winters" or "holt_winters_with_monthly" or "histogram"))
+                    throw new NotSupportedException($"unsupported SELECT function: {f}");
+                if (inner.Length == 0)
+                    throw new FormatException($"{f} requires a field argument");
 
                 // Handle COUNT(DISTINCT field)
                 if (f == "count" && inner.StartsWith("DISTINCT ", StringComparison.OrdinalIgnoreCase))
@@ -1028,6 +1037,8 @@ public static class InfluxQlParser
                 }
 
                 var args = inner.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+                if (args.Length == 0)
+                    throw new FormatException($"{f} requires a field argument");
                 if (args[0].IndexOf('(') >= 0)
                     throw new NotSupportedException("nested aggregate functions are not supported");
                 var fld2 = Unq(args[0]);

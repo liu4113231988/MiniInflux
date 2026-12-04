@@ -15,11 +15,16 @@ using MiniInflux.Net10.Storage;
 
 var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
 {
-    Args = args,
+    Args = args.FirstOrDefault() == "--healthcheck" ? args[1..] : args,
     ContentRootPath = AppContext.BaseDirectory
 });
 builder.Host.UseConsoleLifetime();
 var options = MiniInfluxOptions.Load(builder.Configuration);
+if (args.FirstOrDefault() == "--healthcheck")
+{
+    Environment.ExitCode = await HealthProbe.CheckAsync(options) ? 0 : 1;
+    return;
+}
 using var dataDirectoryLock = DataDirectoryLock.Acquire(options.DataPath);
 BackupManager.ApplyPendingRestore(options.DataPath);
 
@@ -124,7 +129,8 @@ var engine = new TsdbEngine(
     compactionMaxWriteBytesPerSecond: options.Storage.CompactionMaxWriteBytesPerSecond,
     minFreeDiskBytes: options.Storage.MinFreeDiskBytes,
     lastValueCacheMaxEntries: options.Storage.LastValueCacheMaxEntries,
-    logger: runtimeLogger);
+    logger: runtimeLogger,
+    walSyncOnWrite: options.Wal.SyncOnWrite);
 
 builder.Services.AddSingleton(engine);
 var writeQueue = new WriteQueue(engine, options.Write.QueueCapacity, options.Write.BatchSize,
