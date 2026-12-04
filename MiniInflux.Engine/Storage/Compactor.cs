@@ -1043,17 +1043,7 @@ public sealed class Compactor
         }).ToList();
     }
 
-    private static Dictionary<string, string> ParseTags(string s)
-    {
-        var d = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (string.IsNullOrEmpty(s)) return d;
-        foreach (var p in s.Split(','))
-        {
-            var i = p.IndexOf('=');
-            if (i > 0) d[p[..i]] = p[(i + 1)..];
-        }
-        return d;
-    }
+    private static Dictionary<string, string> ParseTags(string s) => SeriesKey.DecodeTags(s);
 
     private sealed record CompactionTask(string Db, string Rp, ShardGroupInfo Shard, int Level, List<FileCandidate> Files);
     private sealed record FileCandidate(string Path, long Length, DateTime LastWriteUtc, int Level, long? MinTimeNs, long? MaxTimeNs);

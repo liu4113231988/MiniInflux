@@ -143,7 +143,8 @@ public static class LineProtocolParser
                 if (previousTag != null && string.CompareOrdinal(previousTag, tagKey) > 0)
                     tagsSorted = false;
                 previousTag = tagKey;
-                tags[tagKey] = stringPool.Get(line[(eq + 1)..tagEnd]);
+                if (!tags.TryAdd(tagKey, stringPool.Get(line[(eq + 1)..tagEnd])))
+                    throw new FormatException($"duplicate tag key: {tagKey}");
                 tagStart = tagEnd + 1;
             }
 
@@ -153,6 +154,7 @@ public static class LineProtocolParser
         }
 
         var fields = new Dictionary<string, FieldValue>(2, StringComparer.Ordinal);
+        if (fieldsStart >= fieldsEnd) throw new FormatException("invalid line protocol: missing field set");
         var fieldStart = fieldsStart;
         while (fieldStart < fieldsEnd)
         {
@@ -312,7 +314,13 @@ public static class LineProtocolParser
         var seriesPart = line[..first]; var fieldPart = second < 0 ? line[(first+1)..] : line[(first+1)..second]; var timePart = second < 0 ? null : line[(second+1)..].Trim();
         var mt = SplitUnescaped(seriesPart, ','); var measurement = UnescapeKey(mt[0]);
         var tags = new Dictionary<string,string>(StringComparer.Ordinal);
-        for (int i=1;i<mt.Count;i++){var kv=SplitFirstUnescaped(mt[i],'='); tags[UnescapeKey(kv.Key)]=UnescapeKey(kv.Value);}        
+        for (int i = 1; i < mt.Count; i++)
+        {
+            var kv = SplitFirstUnescaped(mt[i], '=');
+            var key = UnescapeKey(kv.Key);
+            if (!tags.TryAdd(key, UnescapeKey(kv.Value)))
+                throw new FormatException($"duplicate tag key: {key}");
+        }
         var fields = new Dictionary<string,FieldValue>(StringComparer.Ordinal);
         foreach(var f in SplitUnescaped(fieldPart, ',')){var kv=SplitFirstUnescaped(f,'='); fields[UnescapeKey(kv.Key)]=ParseFieldValue(kv.Value);}        
         var ts = string.IsNullOrEmpty(timePart) ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()*1_000_000 : checked(long.Parse(timePart, CultureInfo.InvariantCulture)*precision.Multiplier);
@@ -362,7 +370,8 @@ public static class LineProtocolParser
                 if (previousTag != null && string.CompareOrdinal(previousTag, tagKey) > 0)
                     tagsSorted = false;
                 previousTag = tagKey;
-                tags[tagKey] = stringPool.Get(line, eq + 1, tagEnd - eq - 1);
+                if (!tags.TryAdd(tagKey, stringPool.Get(line, eq + 1, tagEnd - eq - 1)))
+                    throw new FormatException($"duplicate tag key: {tagKey}");
                 tagStart = tagEnd + 1;
             }
 
@@ -372,6 +381,7 @@ public static class LineProtocolParser
         }
 
         var fields = new Dictionary<string, FieldValue>(2, StringComparer.Ordinal);
+        if (fieldsStart >= fieldsEnd) throw new FormatException("invalid line protocol: missing field set");
         var fieldStart = fieldsStart;
         while (fieldStart < fieldsEnd)
         {

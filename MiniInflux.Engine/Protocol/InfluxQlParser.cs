@@ -225,7 +225,7 @@ public static class InfluxQlParser
                 {
                     rest = rest[9..];
                     var token = ReadToken(ref rest);
-                    durationNs = token.Equals("INF", StringComparison.OrdinalIgnoreCase) ? 0 : DurationToNs(token);
+                    durationNs = RetentionDurationToNs(token);
                 }
                 else if (rest.StartsWith("REPLICATION ", StringComparison.OrdinalIgnoreCase))
                 {
@@ -268,6 +268,9 @@ public static class InfluxQlParser
         };
     }
 
+    static long RetentionDurationToNs(string value) =>
+        value.Equals("INF", StringComparison.OrdinalIgnoreCase) ? 0 : DurationToNs(value);
+
     static ParsedQuery ParseCreateRp(string q)
     {
         var rest = q["CREATE RETENTION POLICY ".Length..].Trim();
@@ -277,7 +280,7 @@ public static class InfluxQlParser
         ReadToken(ref rest);
         var isDefault = rest.TrimStart().StartsWith("DEFAULT", StringComparison.OrdinalIgnoreCase);
         return new() { Kind = QueryKind.CreateRetentionPolicy, RpName = Unq(name),
-            Database = Unq(db), RpDurationNs = DurationToNs(duration), RpDefault = isDefault };
+            Database = Unq(db), RpDurationNs = RetentionDurationToNs(duration), RpDefault = isDefault };
     }
 
     static ParsedQuery ParseAlterRp(string q)
@@ -290,7 +293,7 @@ public static class InfluxQlParser
         while (rest.Length > 0)
         {
             if (rest.StartsWith("DURATION ", StringComparison.OrdinalIgnoreCase))
-            { rest = rest["DURATION ".Length..].TrimStart(); durationNs = DurationToNs(ReadToken(ref rest)); }
+            { rest = rest["DURATION ".Length..].TrimStart(); durationNs = RetentionDurationToNs(ReadToken(ref rest)); }
             else if (rest.StartsWith("DEFAULT", StringComparison.OrdinalIgnoreCase))
             { isDefault = true; rest = rest["DEFAULT".Length..].TrimStart(); }
             else ReadToken(ref rest);

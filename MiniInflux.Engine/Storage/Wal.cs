@@ -312,17 +312,17 @@ public sealed class WalManager : IDisposable
             pointSeries[i] = idx;
         }
 
-        writer.WriteUInt16((ushort)seriesList.Count);
+        writer.WriteUInt16(CheckedSeriesCount(seriesList.Count));
         foreach (var entry in seriesList)
         {
             writer.WriteString16(entry.Sample.Measurement);
-            writer.WriteByte((byte)entry.Sample.Tags.Count);
+            writer.WriteByte(CheckedColumnCount(entry.Sample.Tags.Count, "tags"));
             foreach (var t in entry.Sample.Tags)
             {
                 writer.WriteString16(t.Key);
                 writer.WriteString16(t.Value);
             }
-            writer.WriteByte((byte)entry.Fields.Count);
+            writer.WriteByte(CheckedColumnCount(entry.Fields.Count, "fields"));
             foreach (var (name, kind) in entry.Fields)
             {
                 writer.WriteString16(name);
@@ -370,17 +370,17 @@ public sealed class WalManager : IDisposable
         writer.WriteString16(db);
         writer.WriteString16(rp);
 
-        writer.WriteUInt16((ushort)series.Count);
+        writer.WriteUInt16(CheckedSeriesCount(series.Count));
         foreach (var desc in series)
         {
             writer.WriteString16(desc.Measurement);
-            writer.WriteByte((byte)desc.TagKeys.Length);
+            writer.WriteByte(CheckedColumnCount(desc.TagKeys.Length, "tags"));
             for (var t = 0; t < desc.TagKeys.Length; t++)
             {
                 writer.WriteString16(desc.TagKeys[t]);
                 writer.WriteString16(desc.TagValues[t]);
             }
-            writer.WriteByte((byte)desc.FieldNames.Length);
+            writer.WriteByte(CheckedColumnCount(desc.FieldNames.Length, "fields"));
             for (var f = 0; f < desc.FieldNames.Length; f++)
             {
                 writer.WriteString16(desc.FieldNames[f]);
@@ -420,6 +420,12 @@ public sealed class WalManager : IDisposable
             }
         }
     }
+
+    private static ushort CheckedSeriesCount(int count) => count <= ushort.MaxValue
+        ? (ushort)count : throw new FormatException("a WAL batch supports at most 65535 series; split the batch");
+
+    private static byte CheckedColumnCount(int count, string name) => count <= byte.MaxValue
+        ? (byte)count : throw new FormatException($"a WAL series supports at most 255 {name}");
 
     private WalPosition WriteRecord(ReadOnlySpan<byte> payload, uint crc)
     {
@@ -495,6 +501,7 @@ public sealed class WalManager : IDisposable
         public void WriteString16(string value)
         {
             var byteCount = Encoding.UTF8.GetByteCount(value);
+            if (byteCount > ushort.MaxValue) throw new FormatException("a WAL string supports at most 65535 UTF-8 bytes");
             WriteUInt16((ushort)byteCount);
             _written += Encoding.UTF8.GetBytes(value, Ensure(byteCount));
         }

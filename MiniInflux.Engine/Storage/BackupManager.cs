@@ -9,21 +9,25 @@ public static class BackupManager
 
     public static void CreateBackup(string source, string destination)
     {
+        source = NormalizeDataRoot(source);
+        destination = NormalizeDataRoot(destination);
         EnsureDestinationOutsideSource(source, destination);
 
-        var staging = destination + ".staging";
-        ReplaceDirectory(staging, source);
-        // manifest.json is copied last: an earlier snapshot could reference segment files that were
-        // only registered (flush/compaction) after the bulk copy enumerated the source tree.
-        CopyManifest(source, staging);
-        // A manifest that was updated concurrently may reference segments the bulk copy missed;
-        // the shard-file fixup runs after the manifest copy so every referenced segment is present.
-        CopyMissingShardFiles(source, staging);
-        var metadata = BuildMetadata(staging, source);
-        File.WriteAllText(Path.Combine(staging, MetadataFileName), JsonSerializer.Serialize(metadata, EngineJsonContext.Default.BackupMetadata));
+        var staging = CreateStagingDirectory(destination);
+        try
+        {
+            CopyDirectory(source, staging);
+            // A newer manifest may reference segments created after the bulk copy began.
+            CopyManifest(source, staging);
+            CopyMissingShardFiles(source, staging);
+            ValidateManifestReferences(staging);
+            var metadata = BuildMetadata(staging, source);
+            File.WriteAllText(Path.Combine(staging, MetadataFileName),
+                JsonSerializer.Serialize(metadata, EngineJsonContext.Default.BackupMetadata));
 
-        if (Directory.Exists(destination)) Directory.Delete(destination, recursive: true);
-        Directory.Move(staging, destination);
+            PublishStagedCopy(staging, destination);
+        }
+        finally { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); }
     }
 
     public static void PrepareRestore(string backupPath, string dataRoot)
@@ -31,14 +35,51 @@ public static class BackupManager
         if (!Directory.Exists(backupPath))
             throw new DirectoryNotFoundException("backup path does not exist");
 
+        backupPath = NormalizeDataRoot(backupPath);
         dataRoot = NormalizeDataRoot(dataRoot);
+        var pending = dataRoot + ".restore-pending";
+        EnsureDestinationOutsideSource(backupPath, dataRoot);
+        EnsureDestinationOutsideSource(backupPath, pending);
+        EnsureDestinationOutsideSource(backupPath, dataRoot + ".restore-previous");
         ValidateBackup(backupPath);
 
-        var pending = dataRoot + ".restore-pending";
-        var staging = pending + ".staging";
-        ReplaceDirectory(staging, backupPath);
-        if (Directory.Exists(pending)) Directory.Delete(pending, recursive: true);
-        Directory.Move(staging, pending);
+        var staging = CreateStagingDirectory(pending);
+        try
+        {
+            CopyDirectory(backupPath, staging);
+            ValidateBackup(staging);
+            PublishStagedCopy(staging, pending);
+        }
+        finally { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); }
+    }
+
+    // Stage on the destination volume. A fixed suffix can alias the source (for example,
+    // backing up "store.staging" to "store"), and must never be deleted before the copy.
+    private static string CreateStagingDirectory(string destination)
+    {
+        var parent = Path.GetDirectoryName(destination)
+            ?? throw new InvalidOperationException("backup or restore destination cannot be a filesystem root");
+        var stage = Path.Combine(parent, ".miniinflux-stage-" + Guid.NewGuid().ToString("N"));
+        return Directory.CreateDirectory(stage).FullName;
+    }
+
+    private static void PublishStagedCopy(string staging, string destination)
+    {
+        string? previous = null;
+        if (Directory.Exists(destination))
+        {
+            previous = staging + ".previous";
+            Directory.Move(destination, previous);
+        }
+        try { Directory.Move(staging, destination); }
+        catch
+        {
+            if (previous != null && !Directory.Exists(destination))
+                Directory.Move(previous, destination);
+            throw;
+        }
+
+        if (previous != null) Directory.Delete(previous, recursive: true);
     }
 
     public static void ApplyPendingRestore(string dataRoot)
@@ -156,12 +197,6 @@ public static class BackupManager
                 }
             }
         }
-    }
-
-    private static void ReplaceDirectory(string destination, string source)
-    {
-        if (Directory.Exists(destination)) Directory.Delete(destination, recursive: true);
-        CopyDirectory(source, destination);
     }
 
     private static void CopyManifest(string source, string staging)

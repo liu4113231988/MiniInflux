@@ -3,6 +3,7 @@ name: Verify MiniInflux
 on:
   push:
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read

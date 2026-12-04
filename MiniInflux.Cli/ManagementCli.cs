@@ -1228,13 +1228,11 @@ public static class ManagementCli
 
                         if (!tagIndex.TryGetValue(meta.Measurement, out var tagMap))
                             tagIndex[meta.Measurement] = tagMap = new(StringComparer.Ordinal);
-                        foreach (var part in meta.TagsCanonical.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                        foreach (var (tag, value) in SeriesKey.DecodeTags(meta.TagsCanonical))
                         {
-                            var i = part.IndexOf('=');
-                            if (i <= 0) continue;
-                            if (!tagMap.TryGetValue(part[..i], out var valueSet))
-                                tagMap[part[..i]] = valueSet = new(StringComparer.Ordinal);
-                            valueSet.Add(part[(i + 1)..]);
+                            if (!tagMap.TryGetValue(tag, out var valueSet))
+                                tagMap[tag] = valueSet = new(StringComparer.Ordinal);
+                            valueSet.Add(value);
                         }
                     }
                 }
