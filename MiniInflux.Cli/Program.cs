@@ -21,7 +21,10 @@ internal static class CliEntryPoint
         try
         {
             var options = CommandLineOptions.Parse(args);
-            using var dataDirectoryLock = DataDirectoryLock.Acquire(options.DataPath);
+            // Import validates that --data is outside the source backup before creating
+            // the sibling lock file. Other commands keep the common offline lock.
+            using var dataDirectoryLock = string.Equals(args[0].Trim(), "import", StringComparison.OrdinalIgnoreCase)
+                ? null : DataDirectoryLock.Acquire(options.DataPath);
             var exitCode = ManagementCli.TryRun(args, options, Console.Out, Console.Error);
             if (!exitCode.HasValue)
             {

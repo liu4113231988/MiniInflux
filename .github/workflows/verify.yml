@@ -24,3 +24,29 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -t miniinflux:ci .
       - run: bash scripts/docker-smoke.sh miniinflux:ci
+
+  influx12-portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Fetch and verify official InfluxDB 1.12.2 fixture tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/influx12"
+          cd "$RUNNER_TEMP/influx12"
+          curl -fsSL --retry 3 https://dl.influxdata.com/influxdb/releases/v1.12.2/influxdb-1.12.2_linux_amd64.tar.gz -o influx12.tar.gz
+          echo '941f2fd674f165343202e6d829c59e799be4161bb2599c956c547101c10e685a  influx12.tar.gz' | sha256sum -c
+          tar -xzf influx12.tar.gz
+      - name: Build MiniInflux and publish Native AOT CLI
+        run: |
+          dotnet build MiniInflux/MiniInflux.csproj -c Release -p:PublishAot=false
+          dotnet publish MiniInflux.Cli/MiniInflux.Cli.csproj -c Release -r linux-x64 --self-contained true -o "$RUNNER_TEMP/miniinfluxctl"
+      - name: Verify offline import from a real portable backup
+        run: |
+          bash scripts/influx12-portable-smoke.sh \
+            "$RUNNER_TEMP/influx12/influxdb-1.12.2/usr/bin/influxd" \
+            "$RUNNER_TEMP/influx12/influxdb-1.12.2/usr/bin/influx_inspect" \
+            "$RUNNER_TEMP/miniinfluxctl/miniinfluxctl"

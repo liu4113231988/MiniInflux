@@ -263,3 +263,31 @@ WalFsync 包括后台定时、轮转、最终关闭的刷盘计时；脚本增�
 第二轮（最终代码，16 并发、120 秒）：成功 70,780,000 点，连续三次 COUNT 都一致；但启动第 7.805 秒集中返回 8 次 HTTP 429，本轮 Valid=false，不计作零拒绝吞吐成绩。2 秒采样在相邻窗口看到 buffer 升到 680,000 点；结合固定 16 series、16 请求和约 200 ms 的拒绝延迟，怀疑瞬时 buffer 上限保护，旧日志无法直接确认具体异常，不能将采样峰值当作瞬时峰值。保留原始结果：.benchmarks/sustained-43d4d2a24e294e07886d35dec5629a65/。成功点数没有少计；不通过提高 buffer 上限掩盖拒绝，后续背压优化仍保留在计划中。
 
 第三轮（开启独立警告日志，16 并发、120 秒）：成功 70,720,000 点，失败 0，连续三次 COUNT 均为 70,720,000；约 588,901 points/s，p99 306.30 ms。日志未出现写入拒绝，未复现第二轮的 429。证据：.benchmarks/sustained-95f2e9d7df7b4b7f92803b8c5d1f16bf/。三轮均未再出现成功点数少计，其中两轮严格校验通过、一轮因 429 未通过；不抹去失败轮次，也不承诺任意压力下零拒绝。
+
+## 重复时间戳批写与内存缓冲区流式读取
+
+基线 `046d73e`，.NET 10 Release，Linux 同一云机、每进程固定 2 个逻辑 CPU，关闭分层编译。按基线、优化、优化、基线顺序交替运行，每个进程 7 个计时轮次，表中为各版本 14 轮的中位数。输入为 32 个系列、每批 2,048 点，不同系列有相同时间戳。读取阶段有 98,304 个缓冲点，执行 `SELECT v FROM m LIMIT 4096` 的分块读取。
+
+| 指标 | 基线 | 优化 |
+|---|---:|---:|
+| 引擎写入吞吐 | 1,149,362 点/秒 | 1,968,854 点/秒 |
+| 写入批次 p95 | 4.878 ms | 3.757 ms |
+| 写入分配量 | 502.48 B/点 | 303.02 B/点 |
+| 分块读取 p50 | 180.487 ms | 6.469 ms |
+| 分块读取 p95 | 295.503 ms | 9.663 ms |
+| 读取分配量 | 98,266,186 B/次 | 5,205,024 B/次 |
+
+可用同一探针分别链接两版引擎。把 `/tmp/miniinflux-base` 换成基线工作树，按运行机器权限选 2 个可用的 CPU 编号：
+
+```bash
+git worktree add --detach /tmp/miniinflux-base 046d73e
+dotnet build scripts/HotPathBench.csproj -c Release -o /tmp/hotpath-base \\
+  -p:EngineProject=/tmp/miniinflux-base/MiniInflux.Engine/MiniInflux.Engine.csproj
+dotnet build scripts/HotPathBench.csproj -c Release -o /tmp/hotpath-after
+for version in base after after base; do
+  DOTNET_PROCESSOR_COUNT=2 DOTNET_TieredCompilation=0 taskset -c 5,6 \\
+    dotnet "/tmp/hotpath-$version/HotPathBench.dll"
+done
+```
+
+探针保留 WAL 追加，但禁用定时刷盘和后台 flush/compaction；写入计时不含 Line Protocol 解析。读取是当前内存缓冲区的有限行查询，不代表磁盘冷读、HTTP 网络延迟或开启同步刷盘时的吞吐。分配量为执行线程的托管分配，不是进程常驻内存。

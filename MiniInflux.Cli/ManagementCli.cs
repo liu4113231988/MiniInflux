@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using MiniInflux.Net10;
+using MiniInflux.Cli;
 using MiniInflux.Net10.Model;
 using MiniInflux.Net10.Storage;
 
@@ -28,6 +29,7 @@ public static class ManagementCli
             "compact" => RunCompact(commandArgs, options, output, error),
             "backup" => RunBackup(commandArgs, options, output, error),
             "restore" => RunRestore(commandArgs, options, output, error),
+            "import" => RunImport(commandArgs, options, output, error),
             "help" or "--help" or "-h" => ShowHelp(output),
             _ => null
         };
@@ -36,9 +38,9 @@ public static class ManagementCli
     private static readonly HashSet<string> KnownOptions = new(StringComparer.OrdinalIgnoreCase)
     {
         "--data", "--format", "--path", "--points", "--concurrency", "--dry-run",
-        "--db", "--measurement", "--help", "-h",
+        "--db", "--measurement", "--help", "-h", "--influx-inspect",
         // Global storage/WAL overrides parsed by CommandLineOptions.
-        "--flush-threshold", "--wal-fsync", "--wal-fsync-interval-ms", "--wal-max-file-bytes",
+        "--flush-threshold", "--wal-fsync", "--wal-fsync-interval-ms", "--wal-sync-on-write", "--wal-max-file-bytes",
         "--storage-max-series-per-database", "--storage-max-fields-per-measurement",
         "--storage-max-buffer-points", "--storage-max-buffer-bytes"
     };
@@ -979,6 +981,65 @@ public static class ManagementCli
         return 0;
     }
 
+    private static int RunImport(string[] args, MiniInfluxOptions options, TextWriter output, TextWriter error)
+    {
+        const string usage = "Usage: miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--dry-run]";
+        if (HasFlag(args, "--help") || HasFlag(args, "-h"))
+        {
+            output.WriteLine(usage);
+            return 0;
+        }
+        if (args.Length == 0 || args[0] != "influxdb-portable" ||
+            !TryGetOption(args, "--path", out var source) || !TryGetOption(args, "--data", out var target) ||
+            !TryGetOption(args, "--influx-inspect", out var inspector))
+        {
+            error.WriteLine(usage);
+            return 2;
+        }
+        var format = ParseBenchmarkFormat(args);
+        if (format is not ("text" or "json"))
+        {
+            error.WriteLine("import supports only --format text or json");
+            return 2;
+        }
+        try
+        {
+            var result = InfluxPortableImport.Import(source, target, inspector, options, HasFlag(args, "--dry-run"));
+            if (format == "json")
+            {
+                using var bytes = new MemoryStream();
+                using (var json = new Utf8JsonWriter(bytes))
+                {
+                    json.WriteStartObject();
+                    json.WriteNumber("SchemaVersion", 1);
+                    json.WriteString("Command", "import-influxdb-portable");
+                    json.WriteString("Manifest", result.Manifest);
+                    json.WriteString("DataPath", result.Data);
+                    json.WriteNumber("Shards", result.Shards);
+                    json.WriteNumber("FieldValues", result.FieldValues);
+                    json.WriteBoolean("DryRun", result.DryRun);
+                    json.WriteEndObject();
+                }
+                output.WriteLine(Encoding.UTF8.GetString(bytes.ToArray()));
+            }
+            else
+            {
+                output.WriteLine(result.DryRun ? "import verified (dry run; destination unchanged)" : "import complete");
+                output.WriteLine($"manifest={result.Manifest}");
+                output.WriteLine($"data_path={result.Data}");
+                output.WriteLine($"shards={result.Shards}");
+                output.WriteLine($"field_values={result.FieldValues}");
+            }
+            return 0;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or InvalidOperationException or FormatException
+            or OverflowException or System.ComponentModel.Win32Exception or JsonException or KeyNotFoundException or UnauthorizedAccessException)
+        {
+            error.WriteLine($"InfluxDB portable import failed: {ex.Message}");
+            return 2;
+        }
+    }
+
     private static int ShowHelp(TextWriter output)
     {
         output.WriteLine("Usage: miniinfluxctl <command> [options]");
@@ -992,6 +1053,7 @@ public static class ManagementCli
         output.WriteLine("  compact       Run full compaction across all shards.");
         output.WriteLine("  backup        Create or verify a backup.");
         output.WriteLine("  restore       Prepare a backup for restore (requires restart).");
+        output.WriteLine("  import        Import an InfluxDB portable backup into a new data directory.");
         output.WriteLine("  help          Show this help.");
         output.WriteLine();
         output.WriteLine("Common Options:");
@@ -1044,6 +1106,10 @@ public static class ManagementCli
         output.WriteLine("  miniinfluxctl restore --path DIR [--data PATH] [--dry-run] [--format text|json]");
         output.WriteLine("    Prepare a backup at DIR for restore. The server must be restarted to apply.");
         output.WriteLine("    --dry-run validates the backup without preparing the restore.");
+        output.WriteLine();
+        output.WriteLine("  miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--dry-run] [--format text|json]");
+        output.WriteLine("    Use the matching official InfluxDB 1.12 influx_inspect decoder; no InfluxDB server is required.");
+        output.WriteLine("    Imports recorded data only. Dry run imports and validates in staging, then discards it.");
         return 0;
     }
 

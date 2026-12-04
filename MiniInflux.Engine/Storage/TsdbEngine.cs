@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 using MiniInflux.Net10.Model;
 using MiniInflux.Net10.Protocol;
@@ -13,7 +14,8 @@ public class TsdbEngine : IDisposable
 
     private sealed record BufferedPoint(CompactPoint Compact, SeriesDescriptor Series, WalPosition Position, SeriesKey SeriesKey, long Seq)
     {
-        public Point ToPoint() => Compact.ToPoint(Series);
+        public Point ToPoint(HashSet<string>? requestedFields = null) =>
+            Compact.ToPoint(Series, requestedFields);
     }
 
     // Immutable snapshot of a buffer generation handed off to a background flush. Writers keep
@@ -30,11 +32,12 @@ public class TsdbEngine : IDisposable
         public Task Task = Task.CompletedTask;
     }
 
-    private sealed class PendingPoint(Point point, SeriesKey seriesKey)
+    private struct PendingPoint(Point point, SeriesKey seriesKey)
     {
         public Point Point = point;
         public readonly SeriesKey SeriesKey = seriesKey;
         public bool Cloned;
+        public int SeriesIndex;
     }
 
     private sealed record IndexedSegmentMetadata(List<SegmentColumnMeta> Metas, bool UsedFooter);
@@ -336,7 +339,8 @@ public class TsdbEngine : IDisposable
             throw new DiskSpaceExceededException($"insufficient disk space: below the configured minimum of {_minFreeDiskBytes} bytes");
         // EnsureDatabase/EnsureRp/CreateDirectory are idempotent; do them once per (db,rp) per
         // session instead of on every write batch.
-        if (_ensuredDbRp.TryAdd(K(db, rp), 0))
+        var key = K(db, rp);
+        if (_ensuredDbRp.TryAdd(key, 0))
         {
             CreateDatabase(db);
             _manifest.EnsureRp(db, rp);
@@ -353,11 +357,10 @@ public class TsdbEngine : IDisposable
         // Build the compact batch (shared series descriptors + per-point value arrays, with per-series
         // field unions) once and feed it to both the WAL and the memory buffer, so series derivation
         // and field-union computation happen a single time instead of twice.
-        var (compactPoints, seriesDescs) = BuildCompactBatch(pending);
+        var (compactPoints, seriesDescs, latestBySeries) = BuildCompactBatch(pending);
 
         // Use per-db|rp lock only; the global lock is no longer needed for writes because
         // _locks is a ConcurrentDictionary and _seriesKeys/_bufferedPointCount are updated under the per-key lock.
-        var key = K(db, rp);
         var lk = GetLock(key);
         using (WriteDiagnostics.Measure(WriteDiagnostics.Stage.WriteLockWait))
             lk.EnterWriteLock();
@@ -365,7 +368,7 @@ public class TsdbEngine : IDisposable
         {
             using var writeTiming = WriteDiagnostics.Measure(WriteDiagnostics.Stage.WriteLocked);
             // Cardinality check inside the write lock to avoid a TOCTOU race.
-            CheckCardinalityLocked(db, pending);
+            CheckCardinalityLocked(db, latestBySeries);
             // CheckBufferLimit inside the lock to prevent concurrent writes from exceeding limits.
             CheckBufferLimit(compactPoints);
             
@@ -383,7 +386,7 @@ public class TsdbEngine : IDisposable
                 list = existing;
 
                 // 批量添加写入点，减少锁持有时间内的操作
-                AddWrittenPoints(db, key, list, pending, compactPoints, seriesDescs, walPosition);
+                AddWrittenPoints(db, key, list, pending, compactPoints, seriesDescs, latestBySeries, walPosition);
                 _lastBufferWriteTicks[key] = DateTime.UtcNow.Ticks;
                 UpdateBufferReplayFloor(key, list);
             }
@@ -438,44 +441,90 @@ public class TsdbEngine : IDisposable
         if (pts.Count == 1) return pending;
 
         var strictlyIncreasingTimestamps = true;
+        var nonDecreasingTimestamps = true;
         var lastTimestamp = first.TimestampNs;
         for (var i = 1; i < pts.Count; i++)
         {
             var point = pts[i];
             if (point.TimestampNs <= lastTimestamp) strictlyIncreasingTimestamps = false;
+            if (point.TimestampNs < lastTimestamp) nonDecreasingTimestamps = false;
             lastTimestamp = point.TimestampNs;
             pending.Add(new PendingPoint(point, FastSeriesKey(point)));
         }
 
         if (strictlyIncreasingTimestamps) return pending;
 
-        var map = new Dictionary<(string Meas, string Tags, long Ts), PendingPoint>();
-        foreach (var candidate in pending)
+        // In timestamp-ordered telemetry, repeated timestamps across different series are
+        // common. Only tied groups can contain duplicates; keep the scratch map scoped to
+        // one group. Unordered input still uses a batch-wide map.
+        var rows = CollectionsMarshal.AsSpan(pending);
+        var written = 0;
+        if (nonDecreasingTimestamps)
         {
-            var p = candidate.Point;
-            var key = (p.Measurement, candidate.SeriesKey.TagsCanonical, p.TimestampNs);
-            if (map.TryGetValue(key, out var existing))
+            Dictionary<SeriesKey, int>? tied = null;
+            for (var i = 0; i < rows.Length;)
             {
-                if (!existing.Cloned)
+                var end = i + 1;
+                var timestamp = rows[i].Point.TimestampNs;
+                while (end < rows.Length && rows[end].Point.TimestampNs == timestamp) end++;
+                if (end == i + 1)
                 {
-                    existing.Point = new Point
-                    {
-                        Measurement = existing.Point.Measurement,
-                        Tags = existing.Point.Tags,
-                        Fields = new Dictionary<string, FieldValue>(existing.Point.Fields, StringComparer.Ordinal),
-                        TimestampNs = existing.Point.TimestampNs,
-                        TagsCanonical = existing.Point.TagsCanonical
-                    };
-                    existing.Cloned = true;
+                    rows[written++] = rows[i++];
+                    continue;
                 }
-                foreach (var kv in p.Fields) existing.Point.Fields[kv.Key] = kv.Value;
-            }
-            else
-            {
-                map[key] = candidate;
+                tied ??= new();
+                for (; i < end; i++)
+                {
+                    var candidate = rows[i];
+                    ref var existing = ref CollectionsMarshal.GetValueRefOrAddDefault(tied, candidate.SeriesKey, out var found);
+                    if (found) MergePendingPoint(ref rows[existing], candidate.Point);
+                    else
+                    {
+                        existing = written;
+                        rows[written++] = candidate;
+                    }
+                }
+                tied.Clear();
             }
         }
-        return map.Values.ToList();
+        else
+        {
+            var map = new Dictionary<(SeriesKey, long), int>();
+            for (var i = 0; i < rows.Length; i++)
+            {
+                var candidate = rows[i];
+                var key = (candidate.SeriesKey, candidate.Point.TimestampNs);
+                ref var existing = ref CollectionsMarshal.GetValueRefOrAddDefault(map, key, out var found);
+                if (found) MergePendingPoint(ref rows[existing], candidate.Point);
+                else
+                {
+                    existing = written;
+                    rows[written++] = candidate;
+                }
+            }
+        }
+
+        if (written < pending.Count)
+            pending.RemoveRange(written, pending.Count - written);
+        return pending;
+    }
+
+    private static void MergePendingPoint(ref PendingPoint existing, Point incoming)
+    {
+        if (!existing.Cloned)
+        {
+            existing.Point = new Point
+            {
+                Measurement = existing.Point.Measurement,
+                Tags = existing.Point.Tags,
+                Fields = new Dictionary<string, FieldValue>(existing.Point.Fields, StringComparer.Ordinal),
+                TimestampNs = existing.Point.TimestampNs,
+                TagsCanonical = existing.Point.TagsCanonical
+            };
+            existing.Cloned = true;
+        }
+        foreach (var field in incoming.Fields)
+            existing.Point.Fields[field.Key] = field.Value;
     }
 
     /// <summary>
@@ -1434,20 +1483,9 @@ public class TsdbEngine : IDisposable
         foreach (var buffered in BufferedCandidates(key, measurement, allowedTagsCanonical))
         {
             if (!Match(buffered, measurement, min, max)) continue;
-            var p = buffered.ToPoint();
-            // Always copy Fields: callers merge segment values into the returned point's Fields
-            // outside the read lock, so handing out the live buffer point would corrupt the write
-            // buffer. (Previously only the requestedFields projection copied.)
-            var point = new Point
-            {
-                Measurement = p.Measurement,
-                Tags = p.Tags,
-                Fields = requestedFields == null
-                    ? new Dictionary<string, FieldValue>(p.Fields, StringComparer.Ordinal)
-                    : SelectFields(p.Fields, requestedFields),
-                TimestampNs = p.TimestampNs,
-                TagsCanonical = p.TagsCanonical
-            };
+            // Materialize only the requested fields. Compact rows have no mutable dictionary
+            // to share, so this is already an owned projection for downstream field merges.
+            var point = buffered.ToPoint(requestedFields);
             if (requestedFields != null && point.Fields.Count == 0) continue;
             result.Add((buffered.SeriesKey.TagsCanonical, point.TimestampNs, point));
         }
@@ -1519,7 +1557,7 @@ public class TsdbEngine : IDisposable
         var streamContext = new StreamMergeContext();
         var heap = new PriorityQueue<PointCursor, CursorKey>(CursorKeyComparer.Instance);
 
-        var buffered = SnapshotBufferedForStream(db, rp, meas, min, max, requestedFields, allowedTagsCanonical);
+        var buffered = SnapshotBufferedForStream(db, rp, meas, min, max, allowedTagsCanonical, cancellationToken);
         streamContext.EstimatedBytes += buffered.Count * 128L;
         CheckStreamMemoryBudget(streamContext.EstimatedBytes);
         var segments = ListReadableSegments(db, rp, min, max);
@@ -1536,7 +1574,7 @@ public class TsdbEngine : IDisposable
         }
         if (buffered.Count > 0)
         {
-            var bufferCursor = new BufferPointCursor(buffered);
+            var bufferCursor = new BufferPointCursor(buffered, requestedFields);
             if (bufferCursor.Advance())
                 heap.Enqueue(bufferCursor, new CursorKey(bufferCursor.Ts, bufferCursor.Measurement, bufferCursor.TagsCanonical, segments.Count, IsSeed: false));
         }
@@ -1619,24 +1657,30 @@ public class TsdbEngine : IDisposable
         public abstract bool Advance();
     }
 
-    private sealed class BufferPointCursor(List<(Point Point, SeriesKey SeriesKey)> points) : PointCursor
+    private sealed class BufferPointCursor(List<BufferedPoint> points, HashSet<string>? requestedFields) : PointCursor
     {
         private int _index;
 
         public override bool Advance()
         {
             if (_index >= points.Count) return false;
-            var (first, seriesKey) = points[_index];
-            var ts = first.TimestampNs;
+            var first = points[_index];
+            var ts = first.Compact.TimestampNs;
+            var seriesKey = first.SeriesKey;
             Fields.Clear();
             while (_index < points.Count)
             {
-                var (p, sk) = points[_index];
-                if (p.TimestampNs != ts || sk.Measurement != seriesKey.Measurement || sk.TagsCanonical != seriesKey.TagsCanonical)
+                var p = points[_index];
+                if (p.Compact.TimestampNs != ts || p.SeriesKey != seriesKey)
                     break;
-                // Append order within the buffer is recency order: later writes win.
-                foreach (var kv in p.Fields)
-                    Fields[kv.Key] = kv.Value;
+                // Snapshot rows share immutable field arrays. Apply append sequence order so
+                // later writes win, without creating a Point or tag/field dictionaries per row.
+                var names = p.Series.FieldNames;
+                for (var f = 0; f < names.Length; f++)
+                {
+                    if (p.Compact.Values[f] is { } value && (requestedFields == null || requestedFields.Contains(names[f])))
+                        Fields[names[f]] = value;
+                }
                 _index++;
             }
             Measurement = seriesKey.Measurement;
@@ -1754,10 +1798,10 @@ public class TsdbEngine : IDisposable
                 $"query memory limit exceeded: {estimatedBytes} > {_maxQueryMemoryBytes} (reduce the time range, add a LIMIT, or raise Storage:MaxQueryMemoryBytes)");
     }
 
-    private List<(Point Point, SeriesKey SeriesKey)> SnapshotBufferedForStream(string db, string rp,
-        string? meas, long? min, long? max, HashSet<string>? requestedFields, HashSet<string>? allowedTagsCanonical)
+    private List<BufferedPoint> SnapshotBufferedForStream(string db, string rp,
+        string? meas, long? min, long? max, HashSet<string>? allowedTagsCanonical, CancellationToken cancellationToken)
     {
-        var buffered = new List<(Point Point, SeriesKey SeriesKey)>();
+        var buffered = new List<BufferedPoint>();
         var key = K(db, rp);
         var lk = GetLock(key);
         lk.EnterReadLock();
@@ -1765,31 +1809,33 @@ public class TsdbEngine : IDisposable
         {
             foreach (var bp in BufferedCandidates(key, meas, allowedTagsCanonical))
             {
-                if (!Match(bp, meas, min, max)) continue;
-                var src = bp.ToPoint();
-                var point = requestedFields == null
-                    ? src
-                    : new Point
-                    {
-                        Measurement = src.Measurement,
-                        Tags = src.Tags,
-                        Fields = SelectFields(src.Fields, requestedFields),
-                        TimestampNs = src.TimestampNs,
-                        TagsCanonical = src.TagsCanonical
-                    };
-                buffered.Add((point, bp.SeriesKey));
+                cancellationToken.ThrowIfCancellationRequested();
+                if (Match(bp, meas, min, max)) buffered.Add(bp);
             }
         }
         finally { lk.ExitReadLock(); }
 
-        buffered.Sort(static (a, b) =>
+        for (var i = 1; i < buffered.Count; i++)
         {
-            var c = a.Point.TimestampNs.CompareTo(b.Point.TimestampNs);
-            if (c != 0) return c;
-            c = string.CompareOrdinal(a.SeriesKey.Measurement, b.SeriesKey.Measurement);
-            return c != 0 ? c : string.CompareOrdinal(a.SeriesKey.TagsCanonical, b.SeriesKey.TagsCanonical);
-        });
+            if (CompareBufferedRows(buffered[i - 1], buffered[i]) <= 0) continue;
+            // Timestamp/series-ordered writes are already in stream order. Sort only when
+            // a late write or differing tag order makes this snapshot unordered.
+            buffered.Sort(CompareBufferedRows);
+            break;
+        }
+
         return buffered;
+    }
+
+    private static int CompareBufferedRows(BufferedPoint a, BufferedPoint b)
+    {
+        var c = a.Compact.TimestampNs.CompareTo(b.Compact.TimestampNs);
+        if (c != 0) return c;
+        c = string.CompareOrdinal(a.SeriesKey.Measurement, b.SeriesKey.Measurement);
+        if (c != 0) return c;
+        c = string.CompareOrdinal(a.SeriesKey.TagsCanonical, b.SeriesKey.TagsCanonical);
+        // List.Sort is unstable, and the snapshot can span two buffer generations.
+        return c != 0 ? c : a.Seq.CompareTo(b.Seq);
     }
 
     /// <summary>
@@ -3258,16 +3304,15 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
     /// Check series cardinality limit. Caller must hold the per-key write lock; the shared
     /// series-key set itself is guarded by <see cref="_seriesKeysGate"/>.
     /// </summary>
-    private void CheckCardinalityLocked(string db, List<PendingPoint> pts)
+    private void CheckCardinalityLocked(string db, KeyValuePair<SeriesKey, Point>[] series)
     {
-        var seen = new HashSet<SeriesKey>();
         long total;
         lock (_seriesKeysGate)
         {
             _seriesKeys.TryGetValue(db, out var existing);
             var newSeries = 0;
-            foreach (var p in pts)
-                if (seen.Add(p.SeriesKey) && (existing == null || !existing.Contains(p.SeriesKey)))
+            foreach (var item in series)
+                if (existing == null || !existing.Contains(item.Key))
                     newSeries++;
             total = (existing?.Count ?? 0) + newSeries;
         }
@@ -3409,36 +3454,42 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         }
     }
 
-    private static (CompactPoint[] Points, SeriesDescriptor[] Series) BuildCompactBatch(List<PendingPoint> pending)
+    private static (CompactPoint[] Points, SeriesDescriptor[] Series, KeyValuePair<SeriesKey, Point>[] LatestBySeries)
+        BuildCompactBatch(List<PendingPoint> pending)
     {
         var seriesMap = new Dictionary<SeriesKey, int>();
         var builders = new List<SeriesFieldBuilder>();
-        for (var i = 0; i < pending.Count; i++)
+        var rows = CollectionsMarshal.AsSpan(pending);
+        foreach (ref var row in rows)
         {
-            var p = pending[i];
-            if (!seriesMap.TryGetValue(p.SeriesKey, out var idx))
+            ref var index = ref CollectionsMarshal.GetValueRefOrAddDefault(seriesMap, row.SeriesKey, out var found);
+            if (!found)
             {
-                idx = builders.Count;
-                seriesMap[p.SeriesKey] = idx;
-                builders.Add(new SeriesFieldBuilder(p.Point));
+                index = builders.Count;
+                builders.Add(new SeriesFieldBuilder(row.SeriesKey, row.Point));
             }
             else
             {
-                builders[idx].MergeFields(p.Point);
+                builders[index].MergeFields(row.Point);
             }
+            row.SeriesIndex = index;
         }
 
         var series = new SeriesDescriptor[builders.Count];
+        var latest = new KeyValuePair<SeriesKey, Point>[builders.Count];
         for (var s = 0; s < builders.Count; s++)
-            series[s] = builders[s].Build();
-
-        var compact = new CompactPoint[pending.Count];
-        for (var i = 0; i < pending.Count; i++)
         {
-            var sidx = seriesMap[pending[i].SeriesKey];
-            compact[i] = pending[i].Point.ToCompactPoint(sidx, series[sidx]);
+            series[s] = builders[s].Build();
+            latest[s] = new(builders[s].Key, builders[s].Latest);
         }
-        return (compact, series);
+
+        var compact = new CompactPoint[rows.Length];
+        for (var i = 0; i < rows.Length; i++)
+        {
+            var index = rows[i].SeriesIndex;
+            compact[i] = rows[i].Point.ToCompactPoint(index, series[index]);
+        }
+        return (compact, series, latest);
     }
 
     private sealed class SeriesFieldBuilder
@@ -3449,8 +3500,13 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         private readonly List<string> _fieldNames;
         private readonly List<FieldKind> _fieldKinds;
 
-        public SeriesFieldBuilder(Point first)
+        public SeriesKey Key { get; }
+        public Point Latest { get; private set; }
+
+        public SeriesFieldBuilder(SeriesKey key, Point first)
         {
+            Key = key;
+            Latest = first;
             _measurement = first.Measurement;
             _tagKeys = new string[first.Tags.Count];
             _tagValues = new string[first.Tags.Count];
@@ -3463,6 +3519,7 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
 
         public void MergeFields(Point p)
         {
+            if (p.TimestampNs > Latest.TimestampNs) Latest = p;
             foreach (var f in p.Fields)
             {
                 var exists = false;
@@ -3476,7 +3533,7 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
             new(_measurement, _tagKeys, _tagValues, _fieldNames.ToArray(), _fieldKinds.ToArray());
     }
 
-    private void AddWrittenPoints(string db, string key, List<BufferedPoint> list, List<PendingPoint> pending, CompactPoint[] compactPoints, SeriesDescriptor[] seriesDescs, WalPosition position)
+    private void AddWrittenPoints(string db, string key, List<BufferedPoint> list, List<PendingPoint> pending, CompactPoint[] compactPoints, SeriesDescriptor[] seriesDescs, KeyValuePair<SeriesKey, Point>[] latestBySeries, WalPosition position)
     {
         using var timing = WriteDiagnostics.Measure(WriteDiagnostics.Stage.BufferAppend);
         if (!_bufBySeries.TryGetValue(key, out var bySeries))
@@ -3486,27 +3543,19 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         }
 
         list.EnsureCapacity(list.Count + pending.Count);
-        var bufferedStart = list.Count;
-        var seenSeries = new HashSet<SeriesKey>();
-        var newSeries = new List<(SeriesKey Key, Point Point)>();
+        var reserveBytes = _maxBufferBytes > 0;
+        var sequenceStart = Interlocked.Add(ref _bufferSeq, pending.Count) - pending.Count + 1;
+        long addedBytes = 0;
         for (var i = 0; i < pending.Count; i++)
         {
             var p = pending[i];
             // SeriesDescriptor is shared across all points of the same series in this batch.
             var desc = seriesDescs[compactPoints[i].SeriesIndex];
-            var buffered = new BufferedPoint(compactPoints[i], desc, position, p.SeriesKey, Interlocked.Increment(ref _bufferSeq));
+            var buffered = new BufferedPoint(compactPoints[i], desc, position, p.SeriesKey, sequenceStart + i);
             list.Add(buffered);
-            if (!bySeries.TryGetValue(p.SeriesKey, out var seriesPoints))
-            {
-                seriesPoints = [];
-                bySeries[p.SeriesKey] = seriesPoints;
-            }
-            seriesPoints.Add(buffered);
-
-            // Only feed genuinely new series into the manifest indexes; re-indexing every series
-            // of every batch costs a global manifest lock + O(series x tags) work per batch.
-            if (seenSeries.Add(p.SeriesKey))
-                newSeries.Add((p.SeriesKey, p.Point));
+            ref var seriesPoints = ref CollectionsMarshal.GetValueRefOrAddDefault(bySeries, p.SeriesKey, out _);
+            (seriesPoints ??= []).Add(buffered);
+            if (reserveBytes) addedBytes += EstimateBufferedPointBytes(buffered.Compact);
         }
 
         // Resolve new series under the shared gate: HashSet.Add is not thread-safe and concurrently
@@ -3515,7 +3564,7 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         lock (_seriesKeysGate)
         {
             if (!_seriesKeys.TryGetValue(db, out var keys)) { keys = []; _seriesKeys[db] = keys; }
-            foreach (var (seriesKey, point) in newSeries)
+            foreach (var (seriesKey, point) in latestBySeries)
             {
                 if (!keys.Add(seriesKey)) continue;
                 (indexPoints ??= []).Add((point.Measurement, seriesKey.TagsCanonical, point.Tags));
@@ -3526,16 +3575,11 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
             _manifest.UpdateIndexes(db, indexPoints);
 
         Interlocked.Add(ref _bufferedPointCount, pending.Count);
-        if (_maxBufferBytes > 0)
-            for (var i = 0; i < pending.Count; i++)
-            {
-                var bp = list[bufferedStart + i];
-                Interlocked.Add(ref _bufferedByteCount, EstimateBufferedPointBytes(bp.Compact));
-            }
+        if (reserveBytes)
+            Interlocked.Add(ref _bufferedByteCount, addedBytes);
 
-        // write-path last-value cache update (flush later validates via segment footer maxTime)
-        var rp = key.Length > db.Length + 1 ? key[(db.Length + 1)..] : "autogen";
-        _lastValueCache.UpdateMany(db, rp, pending.Select(static p => p.Point));
+        // The batch already has one newest, deduplicated point per series.
+        _lastValueCache.UpdateDistinctSeries(key, latestBySeries);
     }
 
     private IEnumerable<BufferedPoint> BufferedCandidates(string key, string? measurement, HashSet<string>? allowedTagsCanonical)

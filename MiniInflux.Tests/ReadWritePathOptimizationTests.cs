@@ -274,4 +274,53 @@ public class ReadWritePathOptimizationTests : IDisposable
             Assert.True(p.Fields.ContainsKey("a"));
         });
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WriteBatch_DuplicateTimestampsAcrossSeriesAndFields_AreMergedInInputOrder(bool unordered)
+    {
+        using var engine = new TsdbEngine(_testDir, walFsync: false, flushIntervalMs: 0,
+            compactionIntervalMs: 0, rpCheckIntervalMs: 0, maxSeriesPerDb: 2);
+        var tied = "cpu,host=a,site=x v=1i 10\ncpu,host=b,site=x v=2i 10\n";
+        var duplicate = "cpu,site=x,host=a x=3i,v=4i 10\n";
+        var newer = "cpu,host=b,site=x v=5i 20\n";
+        var batch = LineProtocolParser.ParseMany(tied + (unordered ? newer + duplicate : duplicate + newer), new TimestampPrecision(1));
+        await engine.WriteInternalAsync("db", "autogen", batch);
+
+        // Deduplication must not mutate any caller-owned point.
+        Assert.Equal(1L, batch[0].Fields["v"].Integer);
+        Assert.False(batch[0].Fields.ContainsKey("x"));
+
+        var points = engine.EnumeratePoints("db", "autogen", "cpu", null, null).ToArray();
+        Assert.Equal(3, points.Length);
+        Assert.Equal("a", points[0].Tags["host"]);
+        Assert.Equal(4L, points[0].Fields["v"].Integer);
+        Assert.Equal(3L, points[0].Fields["x"].Integer);
+        Assert.True(engine.TryGetLastValue("db", "autogen", "cpu", "host=b,site=x", out var last));
+        Assert.Equal(20L, last.TimestampNs);
+        Assert.Equal(5L, last.Fields["v"].Integer);
+        Assert.Equal(2, engine.ListSeries("db", "cpu").Count);
+    }
+
+    [Fact]
+    public async Task EnumeratePoints_ProjectionAcrossOverlappingWrites_PreservesLatestAndComplementaryFields()
+    {
+        using var engine = new TsdbEngine(_testDir, walFsync: false,
+            flushIntervalMs: 0, compactionIntervalMs: 0, rpCheckIntervalMs: 0);
+        for (var i = 0; i < 48; i++)
+        {
+            var batch = LineProtocolParser.ParseMany(
+                $"cpu,host=a v={i}i{(i == 0 ? ",x=5i,z=9i" : "")} 12\ncpu,host=b v=8i 11",
+                new TimestampPrecision(1));
+            await engine.WriteInternalAsync("db", "autogen", batch);
+        }
+
+        var result = engine.EnumeratePoints("db", "autogen", "cpu", null, null,
+            requestedFields: ["v", "x"]).ToArray();
+        Assert.Equal(new long[] { 11, 12 }, result.Select(p => p.TimestampNs));
+        Assert.Equal(47L, result[1].Fields["v"].Integer);
+        Assert.Equal(5L, result[1].Fields["x"].Integer);
+        Assert.False(result[1].Fields.ContainsKey("z"));
+    }
 }

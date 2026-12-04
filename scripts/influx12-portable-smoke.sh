@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Exercises the offline CLI against a real portable backup created by InfluxDB 1.12.
+set -euo pipefail
+
+influxd=$(realpath "${1:?Path to InfluxDB 1.12 influxd}")
+inspect=$(realpath "${2:?Path to InfluxDB 1.12 influx_inspect}")
+cli=$(realpath -m "${3:-MiniInflux.Cli/bin/Release/net10.0/miniinfluxctl.dll}")
+server=$(realpath -m "${4:-MiniInflux/bin/Release/net10.0/MiniInflux.dll}")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/mini-influx-portable.XXXXXXXX")
+src_pid=
+mini_pid=
+
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ -n $src_pid ]]; then kill "$src_pid" 2>/dev/null || true; wait "$src_pid" 2>/dev/null || true; fi
+    if [[ -n $mini_pid ]]; then kill "$mini_pid" 2>/dev/null || true; wait "$mini_pid" 2>/dev/null || true; fi
+    if ((status != 0)); then
+        for log in "$tmp/source.log" "$tmp/mini.log"; do
+            if [[ -f $log ]]; then tail -60 "$log" >&2; fi
+        done
+    fi
+    if [[ ${KEEP_FIXTURE:-0} == 1 ]]; then echo "Fixture: $tmp"; else rm -rf "$tmp"; fi
+    exit "$status"
+}
+trap cleanup EXIT
+
+source_port=${INFLUX12_SOURCE_PORT:-28186}
+backup_port=${INFLUX12_BACKUP_PORT:-28188}
+mini_port=${MINI12_TARGET_PORT:-28286}
+
+export INFLUXDB_META_DIR="$tmp/source/meta"
+export INFLUXDB_DATA_DIR="$tmp/source/data"
+export INFLUXDB_DATA_WAL_DIR="$tmp/source/wal"
+export INFLUXDB_HTTP_BIND_ADDRESS="127.0.0.1:$source_port"
+export INFLUXDB_BIND_ADDRESS="127.0.0.1:$backup_port"
+export INFLUXDB_REPORTING_DISABLED=true
+export INFLUXDB_MONITOR_STORE_ENABLED=false
+"$influxd" >"$tmp/source.log" 2>&1 &
+src_pid=$!
+
+wait_ready() {
+    local url=$1
+    for ((i=0; i<60; i++)); do
+        if curl -fsS --max-time 1 "$url" >/dev/null 2>&1; then return; fi
+        sleep .25
+    done
+    echo "Timed out: $url" >&2
+    return 1
+}
+
+source_url="http://127.0.0.1:$source_port"
+wait_ready "$source_url/ping"
+ddl() {
+    curl -fsS --max-time 15 -XPOST "$source_url/query?db=plant" --data-urlencode "q=$1" |
+        jq -e 'has("results") and all(.results[]; has("error") | not)' >/dev/null
+}
+ddl 'CREATE DATABASE plant'
+ddl 'CREATE RETENTION POLICY archived ON plant DURATION INF REPLICATION 1'
+curl -fsS --max-time 15 "$source_url/write?db=plant&precision=n" --data-binary @- <<'LP'
+pump,host=a,zone=e count=9007199254740993i,ratio=2.0,ok=true,msg="on\\path\"ok" 1764762000000000123
+pump,host=a,zone=e count=99i 1764762000000000124
+pump,host=b,zone=e count=-3i 1764762000000000125
+LP
+curl -fsS --max-time 15 "$source_url/write?db=plant&rp=archived&precision=n" --data-binary \
+    'pump,host=c,zone=w count=7i 1764762000000000126'
+
+# A first snapshot creates a TSM file. The subsequent deletion must survive in the backup.
+"$influxd" backup -portable -host "127.0.0.1:$backup_port" -db plant "$tmp/pre-delete"
+ddl 'DELETE FROM pump WHERE time = 1764762000000000124'
+"$influxd" backup -portable -host "127.0.0.1:$backup_port" -db plant "$tmp/portable"
+for shard in "$tmp/portable/"*.tar.gz; do tar -tzf "$shard"; done >"$tmp/backup-files.txt"
+grep -q '\.tombstone$' "$tmp/backup-files.txt"
+kill "$src_pid"
+wait "$src_pid"
+src_pid=
+(cd "$tmp/portable"; sha256sum -- *) >"$tmp/backup-before.sha256"
+if [[ ${FIXTURE_ONLY:-0} == 1 ]]; then exit 0; fi
+
+run_cli() {
+    case "$cli" in
+        *.dll) dotnet "$cli" "$@" ;;
+        *) "$cli" "$@" ;;
+    esac
+}
+
+run_cli import influxdb-portable --path "$tmp/portable" --data "$tmp/target" --influx-inspect "$inspect" --dry-run
+test ! -d "$tmp/target" || test -z "$(ls -A "$tmp/target")"
+run_cli import influxdb-portable --path "$tmp/portable" --data "$tmp/target" --influx-inspect "$inspect"
+(cd "$tmp/portable"; sha256sum --check "$tmp/backup-before.sha256")
+if run_cli import influxdb-portable --path "$tmp/portable" --data "$tmp/target" --influx-inspect "$inspect"; then
+    echo 'Importer overwrote an existing target' >&2
+    exit 1
+fi
+
+# A broken shard must be rejected without publishing a partial destination.
+cp -a "$tmp/portable" "$tmp/corrupt"
+for shard in "$tmp/corrupt/"*.s2.tar.gz; do truncate -s 8 "$shard"; done
+if run_cli import influxdb-portable --path "$tmp/corrupt" --data "$tmp/rejected" --influx-inspect "$inspect"; then
+    echo 'Importer accepted a truncated shard' >&2
+    exit 1
+fi
+test ! -d "$tmp/rejected" || test -z "$(ls -A "$tmp/rejected")"
+
+DOTNET_ENVIRONMENT=Development MINI_INFLUX_DATA="$tmp/target" \
+    Http__BindAddress="127.0.0.1:$mini_port" dotnet "$server" >"$tmp/mini.log" 2>&1 &
+mini_pid=$!
+wait_ready "http://127.0.0.1:$mini_port/health"
+
+python3 - "$mini_port" <<'PY'
+import json
+import sys
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+def query(q):
+    url = f"http://127.0.0.1:{sys.argv[1]}/query?" + urlencode(dict(db="plant", epoch="ns", q=q))
+    with urlopen(url, timeout=10) as response:
+        result = json.load(response)["results"][0]
+    assert "error" not in result, result
+    return result.get("series", [])
+
+by_host = {}
+for series in query('SELECT * FROM "autogen"."pump" GROUP BY *'):
+    tags = series["tags"]
+    assert tags["zone"] == "e", tags
+    by_host[tags["host"]] = [dict(zip(series["columns"], row)) for row in series["values"]]
+assert by_host == {
+    "a": [{"time": 1764762000000000123, "count": 9007199254740993, "ratio": 2.0, "ok": True, "msg": 'on\\path"ok'}],
+    "b": [{"time": 1764762000000000125, "count": -3, "ratio": None, "ok": None, "msg": None}],
+}, by_host
+other = query('SELECT count FROM "archived"."pump" GROUP BY *')
+assert len(other) == 1 and other[0]["tags"] == {"host":"c", "zone":"w"} and other[0]["values"] == [[1764762000000000126,7]], other
+schema = dict(query('SHOW FIELD KEYS FROM pump')[0]["values"])
+assert schema == {"count":"integer", "ratio":"float", "ok":"boolean", "msg":"string"}, schema
+PY
+echo 'InfluxDB 1.12 portable backup: offline import, original file checksums, deletion, RP, tags, timestamps, and types verified.'

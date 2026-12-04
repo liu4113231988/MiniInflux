@@ -12,6 +12,7 @@ MiniInflux.Net10 is a small single-node time-series database built with .NET 10 
 - InfluxQL subset: `CREATE DATABASE`, `SHOW ...`, `SELECT` (incl. `AS` aliases), `GROUP BY time(...)`, `fill(...)`, `SELECT ... INTO ...`, `DELETE`, `DROP SERIES`, `CREATE|SHOW|DROP CONTINUOUS QUERY`; `format=csv` server-side CSV output on both query endpoints
 - Parameterized queries: `$name` placeholders in WHERE predicates bound per request on `/query` and `/api/v3/query_influxql` (no SQL text concatenation, parse-tree cached)
 - Storage path: write queue, WAL recovery, segment compaction, schema registry, manifest/index metadata
+- Offline InfluxDB 1.12 portable backup import with the official local `influx_inspect` decoder; no running InfluxDB is needed.
 - Operations: admin UI at `/admin`; the separately published `miniinfluxctl` provides `benchmark`, `inspect`, `validate`, `repair`, `compact`, `backup`, and `restore`
 - AOT-friendly: `PublishAot`, trimmed publish, source-generated JSON metadata
 
@@ -191,7 +192,25 @@ docker run -d --name miniinflux \
 
 ## 从 InfluxDB 1.x 迁移
 
-`InfluxMigrator` 通过 InfluxDB 1.x HTTP API 查询并传输数据，不直接读取 `influxd backup -portable`。已有 portable 备份应先还原到兼容的 InfluxDB 实例。原始导出保留纳秒时间戳和系列标签，按源库字段类型编码；降采样模式按时间桶有意改写时间戳。同一字段存在多种类型或无符号整型等不兼容类型时会报错，不会静默转换。旧版无精度标记的 gzip 文件仍按毫秒导入，其中已经丢失的精度或类型只能从原库重新导出。生产迁移先用小批数据核对源目标行数、标签、时间戳和字段类型。
+### 离线导入 InfluxDB 1.12 portable 备份
+
+`miniinfluxctl` 可直接读取 `influxd backup -portable` 目录中的 `.manifest`、`.meta` 和 shard 归档。它调用指定的 InfluxDB 1.12 官方 `influx_inspect` 离线校验和解码 TSM，不需要启动或还原到 InfluxDB 服务。这不是 MiniInflux 原生 `restore` 命令。
+
+```bash
+miniinfluxctl import influxdb-portable --path /backups/plant \
+  --data /srv/miniinflux/plant-imported --influx-inspect /opt/influxdb-1.12/influx_inspect --dry-run
+miniinfluxctl import influxdb-portable --path /backups/plant \
+  --data /srv/miniinflux/plant-imported --influx-inspect /opt/influxdb-1.12/influx_inspect
+```
+
+- `--path` 可传入备份目录或对应的 `.manifest` 文件；若目录里有多个清单，请传具体文件。只导入该清单列出的分片，不会自动重组增量备份链；不支持 legacy 格式。Windows 请传本机可信的 `influx_inspect.exe` 的绝对路径。
+- 保留数据库和保留策略名称、纳秒时间戳、标签和支持的字段类型（有符号整型、浮点、布尔、字符串），不把已删除的点重新导入。为保护历史数据，新库的保留时长为无限；源库用户、连续查询和保留时长不迁移，需另行配置。
+- `--data` 必须是新目录或空目录，且不能在备份目录内。备份只读，导入先在目标同卷暂存，成功后才切换到目标路径。`--dry-run` 也会读取、验证和暂存数据，但不会保留结果。所需空间包括目标库及当前解压的分片，请为大备份提前留足空间。
+- 用新目录启动独立 MiniInflux 验证后再切换生产。核对分库、保留策略、时间范围、标签和字段类型；不要覆盖正在使用的数据目录。
+
+### 在线迁移或旧版 gzip 文件
+
+`InfluxMigrator` 通过 InfluxDB 1.x HTTP API 查询并传输数据。其原始导出保留纳秒时间戳和系列标签，按源库字段类型编码；降采样模式按时间桶有意改写时间戳。同一字段存在多种类型或无符号整型等不兼容类型时会报错，不会静默转换。旧版无精度标记的 gzip 文件仍按毫秒导入，其中已经丢失的精度或类型只能从原库重新导出。
 
 ## 查询、写入与调度能力
 

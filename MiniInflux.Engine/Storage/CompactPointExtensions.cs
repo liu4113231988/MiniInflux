@@ -34,16 +34,18 @@ internal static class CompactPointExtensions
         return new CompactPoint { TimestampNs = p.TimestampNs, SeriesIndex = seriesIndex, Values = values };
     }
 
-    public static Point ToPoint(this CompactPoint cp, SeriesDescriptor desc)
+    public static Point ToPoint(this CompactPoint cp, SeriesDescriptor desc,
+        HashSet<string>? requestedFields = null)
     {
         var tags = new Dictionary<string, string>(desc.TagKeys.Length);
         for (var t = 0; t < desc.TagKeys.Length; t++)
             tags[desc.TagKeys[t]] = desc.TagValues[t];
 
-        var fields = new Dictionary<string, FieldValue>(desc.FieldNames.Length);
+        var fields = new Dictionary<string, FieldValue>(
+            Math.Min(desc.FieldNames.Length, requestedFields?.Count ?? desc.FieldNames.Length), StringComparer.Ordinal);
         for (var f = 0; f < desc.FieldNames.Length; f++)
-            if (cp.Values[f].HasValue)
-                fields[desc.FieldNames[f]] = cp.Values[f]!.Value;
+            if (cp.Values[f] is { } value && (requestedFields == null || requestedFields.Contains(desc.FieldNames[f])))
+                fields[desc.FieldNames[f]] = value;
 
         return new Point
         {

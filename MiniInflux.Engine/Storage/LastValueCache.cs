@@ -101,6 +101,14 @@ public sealed class LastValueCache
         }
     }
 
+    internal void UpdateDistinctSeries(string databaseRetentionKey, ReadOnlySpan<KeyValuePair<SeriesKey, Point>> points)
+    {
+        if (points.IsEmpty) return;
+        var inner = _store.GetOrAdd(databaseRetentionKey, static _ => new ConcurrentDictionary<SeriesKey, Point>());
+        foreach (var (key, point) in points)
+            Update(inner, key, point);
+    }
+
     public bool TryGet(string db, string rp, SeriesKey key, out Point point)
     {
         if (_store.TryGetValue(K(db, rp), out var inner) && inner.TryGetValue(key, out point!))
