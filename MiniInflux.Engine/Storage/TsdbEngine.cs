@@ -2200,6 +2200,12 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         return _compactor.CompactAll();
     }
 
+    internal void CompactImportSegments(string db, string rp, bool finish)
+    {
+        FlushAll();
+        _compactor.CompactImportSegments(db, rp, finish);
+    }
+
     private void RunCompaction()
     {
         if (IsBackupInProgress()) return; // a compaction during backup would delete/rename copied segments

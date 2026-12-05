@@ -131,6 +131,67 @@ public sealed class Compactor
         }
     }
 
+    private const int ImportInputsPerMerge = 32;
+    private const long ImportInputBytesPerMerge = 16L * 1024 * 1024;
+    private long _lastImportOutputSequence;
+
+    // Called only on a fresh, exclusively owned import staging database. Process oldest
+    // L0 runs first. Earlier L1 packs are immutable so overlapping archive passes don't
+    // repeatedly rewrite all previously imported history.
+    internal void CompactImportSegments(string db, string rp, bool finish)
+    {
+        lock (_compactionLock)
+        {
+            foreach (var shard in _manifest.GetShards(db, rp))
+            {
+                var dir = _shardManager.ShardDir(db, rp, shard.Id);
+                // The staging manifest appends L0 files in flush order; filesystem timestamps
+                // can tie (especially on Windows) and are not a safe last-write tie-break.
+                var inputs = shard.SegmentFiles
+                    .Select(name => Path.Combine(dir, name))
+                    .Where(path => InferLevel(path) == 0)
+                    .Select(DescribeFile)
+                    .ToList();
+                List<FileCandidate> pack = [];
+                long bytes = 0;
+
+                void Merge()
+                {
+                    if (_health?.IsDiskSpaceSufficient() == false)
+                        throw new IOException("insufficient disk space for InfluxDB import segment compaction");
+                    var sequence = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), _lastImportOutputSequence + 1);
+                    _lastImportOutputSequence = sequence;
+                    try
+                    {
+                        if (!CompactShard(db, rp, shard, 1, pack, importSequence: sequence))
+                            throw new IOException($"could not compact imported shard {db}/{rp}/{shard.Id}: {_health?.LastFailure}");
+                    }
+                    catch
+                    {
+                        CleanupOrphanOutputs(db, rp, shard.Id, 1);
+                        throw;
+                    }
+
+                    pack.Clear();
+                    bytes = 0;
+                }
+
+                foreach (var input in inputs)
+                {
+                    if (pack.Count >= 2 && input.Length > ImportInputBytesPerMerge - bytes)
+                        Merge();
+                    pack.Add(input);
+                    bytes += input.Length;
+                    if (pack.Count >= ImportInputsPerMerge || (pack.Count >= 2 && bytes >= ImportInputBytesPerMerge))
+                        Merge();
+                }
+
+                if (finish && pack.Count >= 2)
+                    Merge();
+            }
+        }
+    }
+
     /// <summary>
     /// Prevents new compaction runs and waits (bounded) until the in-flight run releases the
     /// compaction lock. Used by online backup so segment files referenced by the manifest cannot
@@ -328,7 +389,7 @@ public sealed class Compactor
         return candidate.MaxTimeNs.Value >= minTimeNs && candidate.MinTimeNs.Value <= maxTimeNs;
     }
 
-    private bool CompactShard(string db, string rp, ShardGroupInfo shard, int outputLevel, List<FileCandidate> segFiles)
+    private bool CompactShard(string db, string rp, ShardGroupInfo shard, int outputLevel, List<FileCandidate> segFiles, long? importSequence = null)
     {
         if (segFiles.Count == 0) return false;
 
@@ -341,7 +402,7 @@ public sealed class Compactor
         // output, so retirement is skipped whenever the store mutated during the rewrite.
         long tombstoneVersionAtRead = _tombstones.CurrentVersion;
 
-        var orderedInputs = segFiles
+        var orderedInputs = importSequence.HasValue ? segFiles : segFiles
             .OrderByDescending(f => f.Level)
             .ThenBy(f => f.LastWriteUtc)
             .ThenBy(f => f.Path, StringComparer.OrdinalIgnoreCase)
@@ -374,11 +435,11 @@ public sealed class Compactor
         // normalize; fall back to the original path for them (rare, old data only).
         var hasLegacyTagColumns = inputMetas.Any(x => x.Metas.Any(m =>
             m.TagsCanonical.Length == 0 && m.Field == "tag" && m.Kind == FieldKind.String));
-        if (hasLegacyTagColumns)
+        if (hasLegacyTagColumns && !importSequence.HasValue)
             return CompactShardMaterialized(db, rp, shard, outputLevel, orderedInputs, gcFloor, tombstoneVersionAtRead);
 
         var shardDir = _shardManager.ShardDir(db, rp, shard.Id);
-        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var nowMs = importSequence ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var retentionCutoffNs = GetRetentionCutoffNs(db, rp);
 
         // Enumerate distinct (measurement, tags, field) groups across all inputs with their

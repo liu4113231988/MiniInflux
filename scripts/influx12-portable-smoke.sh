@@ -70,6 +70,12 @@ ddl 'CREATE DATABASE auxiliary'
 curl -fsS --max-time 15 "$source_url/write?db=auxiliary&precision=n" --data-binary \
     'fan count=88i 1764762000000000126'
 
+# Force many L0 segments within one target shard. The release used to publish these unchanged.
+python3 - <<'PYDATA' | curl -fsS --max-time 60 "$source_url/write?db=plant&rp=autogen&precision=n" --data-binary @-
+for i in range(140000):
+    print(f"bulk,host=b v={i}i {1764762001000000000 + i * 1000}")
+PYDATA
+
 # A first snapshot creates a TSM file. The subsequent deletion must survive in the backup.
 "$influxd" backup -portable -host "127.0.0.1:$backup_port" -db plant "$tmp/pre-delete"
 ddl 'DELETE FROM "autogen"."pump" WHERE time = 1764762000000000124'
@@ -95,10 +101,16 @@ run_cli import influxdb-portable --path "$tmp/portable" --data "$tmp/target" --i
 # The unfiltered import includes both databases; --db selects both RPs from just plant.
 test -d "$tmp/target/db/auxiliary"
 run_cli import influxdb-portable --path "$tmp/portable" --db plant --data "$tmp/plant-only" \
-    --influx-inspect "$inspect" --format json |
+    --influx-inspect "$inspect" --flush-threshold 4096 --format json |
     jq -e '.Database == "plant" and .Shards == 2 and .DryRun == false' >/dev/null
 test -d "$tmp/plant-only/db/plant/archived"
 test ! -e "$tmp/plant-only/db/auxiliary"
+segments=$(find "$tmp/plant-only/db/plant/autogen" -name '*.seg' -type f | wc -l)
+if ((segments > 4)); then
+    echo "Import left too many segments in the tiny-file fixture: $segments" >&2
+    exit 1
+fi
+echo "Compacted bulk import: $segments autogen segments"
 if run_cli import influxdb-portable --path "$tmp/portable" --db missing --data "$tmp/missing" --influx-inspect "$inspect"; then
     echo 'Importer accepted a database missing from the manifest' >&2
     exit 1
@@ -167,6 +179,12 @@ with urlopen(write, timeout=10) as response:
     assert response.status == 204
 default = query("SELECT count FROM pump GROUP BY *")
 assert len(default) == 1 and default[0]["values"] == [[1764762000000000126,7], [1764762000000000127,8]], default
+bulk_start = 1764762001000000000
+for chunk in range(0, 140000, 35000):
+    lo, hi = bulk_start + chunk * 1000, bulk_start + (chunk + 35000) * 1000
+    bulk = query(f'SELECT v FROM "autogen"."bulk" WHERE time >= {lo} AND time < {hi} GROUP BY *')
+    assert len(bulk) == 1 and bulk[0]["tags"] == {"host": "b"}, (chunk, len(bulk))
+    assert bulk[0]["values"] == [[bulk_start + i * 1000, i] for i in range(chunk, chunk + 35000)], chunk
 schema = dict(query('SHOW FIELD KEYS FROM pump')[0]["values"])
 assert schema == {"count":"integer", "ratio":"float", "ok":"boolean", "msg":"string"}, schema
 PY

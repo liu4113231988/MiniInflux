@@ -37,6 +37,48 @@ public class StreamingCompactionTests : IDisposable
     private static long Ns(long seconds) => seconds * 1_000_000_000L;
 
     [Fact]
+    public void ImportCompaction_PacksChronologicalBatchesAndKeepsLatestDuplicate()
+    {
+        using (var engine = new TsdbEngine(_testDir, flushThreshold: 1, rpCheckIntervalMs: 0,
+            flushIntervalMs: 0, compactionIntervalMs: 0))
+        {
+            const int batches = 66;
+            for (int i = 0; i < batches; i++)
+            {
+                engine.Write("db", "autogen", [PointAt(i, Ns(1)), PointAt(i, Ns(i + 2))]);
+                if (i is 32 or 63)
+                    engine.CompactImportSegments("db", "autogen", finish: false);
+            }
+            engine.CompactImportSegments("db", "autogen", finish: true);
+            var files = Directory.GetFiles(_testDir, "*.seg", SearchOption.AllDirectories);
+            Assert.Equal(3, files.Length); // two 32-file packs and a packed two-file tail
+            Assert.All(files, x => Assert.StartsWith("l1-", Path.GetFileName(x)));
+        }
+
+        using var reopened = new TsdbEngine(_testDir, rpCheckIntervalMs: 0, flushIntervalMs: 0, compactionIntervalMs: 0);
+        reopened.Recover();
+        var points = reopened.ReadAllPoints("db", "autogen", "cpu", null, null);
+        Assert.Equal(67, points.Count);
+        Assert.Equal(65d, points.Single(p => p.TimestampNs == Ns(1)).Fields["value"].Float);
+        for (int i = 0; i < 66; i++)
+            Assert.Equal((double)i, points.Single(p => p.TimestampNs == Ns(i + 2)).Fields["value"].Float);
+    }
+
+    [Fact]
+    public void ImportCompaction_MissingInputFailsInsteadOfPublishingPartialOutput()
+    {
+        using var engine = new TsdbEngine(_testDir, flushThreshold: 1, rpCheckIntervalMs: 0,
+            flushIntervalMs: 0, compactionIntervalMs: 0);
+        engine.Write("db", "autogen", [PointAt(1, Ns(1))]);
+        engine.Write("db", "autogen", [PointAt(2, Ns(2))]);
+        var files = Directory.GetFiles(_testDir, "*.seg", SearchOption.AllDirectories);
+        Assert.Equal(2, files.Length);
+        File.Delete(files[0]);
+        Assert.Throws<IOException>(() => engine.CompactImportSegments("db", "autogen", finish: true));
+        Assert.True(File.Exists(files[1]));
+    }
+
+    [Fact]
     public async Task CompactAll_InterleavedDuplicateTimestamps_NewestInputWins()
     {
         using var engine = new TsdbEngine(_testDir, flushThreshold: 1, rpCheckIntervalMs: 0, flushIntervalMs: 0, compactionIntervalMs: 0);

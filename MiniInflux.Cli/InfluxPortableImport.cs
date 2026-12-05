@@ -16,6 +16,8 @@ internal static class InfluxPortableImport
     private const int MaxLineChars = 256 * 1024;
     private const int BatchPoints = 4096;
     private const int BatchChars = 1024 * 1024;
+    // This is a bounded interval between compaction checks, not a per-batch buffer size.
+    private const int CompactCheckFieldValues = 1_600_000;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     internal sealed record Shard(string Database, string Policy, ulong Id, string Archive, long UncompressedBytes);
@@ -45,6 +47,7 @@ internal static class InfluxPortableImport
         if (OperatingSystem.IsWindows()) Directory.CreateDirectory(work);
         else Directory.CreateDirectory(work, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
+        var compactCheckInterval = Math.Clamp((long)options.FlushThreshold * 32, BatchPoints, CompactCheckFieldValues);
         long count = 0;
         try
         {
@@ -80,15 +83,16 @@ internal static class InfluxPortableImport
                         Verify(inspector, extractPath, tsmCount);
                         count = checked(count + RunInspector(inspector,
                             ["export", "-out", "-", "-lponly", "-datadir", extractPath, "-waldir", emptyWal, "-database", shard.Database, "-retention", shard.Policy],
-                            stdout => WriteLines(stdout, engine, shard), allowExportProgress: true));
-                        engine.FlushAll();
+                            stdout => WriteLines(stdout, engine, shard, compactCheckInterval), allowExportProgress: true));
+                        engine.CompactImportSegments(shard.Database, shard.Policy, finish: false);
                     }
                     finally
                     {
                         Directory.Delete(extractPath, recursive: true);
                     }
                 }
-                engine.FlushAll();
+                foreach (var (db, rp) in plan.Shards.Select(s => (s.Database, s.Policy)).Distinct())
+                    engine.CompactImportSegments(db, rp, finish: true);
                 if (!engine.Health.WriteAvailable || engine.Health.FailureCount != 0)
                     throw new IOException("MiniInflux storage reported a failure while importing");
             }
@@ -547,11 +551,12 @@ internal static class InfluxPortableImport
         catch (System.ComponentModel.Win32Exception) { /* An exit raced with Kill. */ }
     }
 
-    private static long WriteLines(TextReader stdout, TsdbEngine engine, Shard shard)
+    private static long WriteLines(TextReader stdout, TsdbEngine engine, Shard shard, long compactCheckInterval)
     {
         var batch = new List<Point>(BatchPoints);
         int chars = 0;
         long lines = 0;
+        long nextCompactCheck = compactCheckInterval;
         foreach (var line in ReadBoundedLines(stdout))
         {
             lines++;
@@ -573,6 +578,11 @@ internal static class InfluxPortableImport
                 engine.Write(shard.Database, shard.Policy, batch);
                 batch.Clear();
                 chars = 0;
+                if (lines >= nextCompactCheck)
+                {
+                    engine.CompactImportSegments(shard.Database, shard.Policy, finish: false);
+                    nextCompactCheck = lines + compactCheckInterval;
+                }
             }
         }
         if (batch.Count > 0) engine.Write(shard.Database, shard.Policy, batch);

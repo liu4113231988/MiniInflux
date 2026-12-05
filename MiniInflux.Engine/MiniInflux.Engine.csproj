@@ -11,5 +11,6 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="MiniInflux.Tests" />
+    <InternalsVisibleTo Include="miniinfluxctl" />
   </ItemGroup>
 </Project>
