@@ -162,6 +162,89 @@ public static class SegmentReader
     /// </summary>
     private const int StreamingBufferBytes = 128 * 1024;
 
+    private const long OffsetCacheBudget = 32L * 1024 * 1024;
+    private const long OffsetEntryBudget = 4L * 1024 * 1024;
+    private static readonly object s_offsetLock = new();
+    private static readonly Dictionary<string, OffsetIndex> s_offsets = new(StringComparer.Ordinal);
+    private static long s_offsetBytes;
+    private sealed record OffsetIndex(long Length, DateTime Modified, long Bytes, List<OfflineBlock>? Blocks);
+
+    private static OffsetIndex? TryGetOffsetIndex(string path)
+    {
+        if (!Path.GetFileName(path).StartsWith("l2-", StringComparison.Ordinal)) return null;
+        var info = new FileInfo(path);
+        if (info.Length < 2L * 1024 * 1024) return null;
+        lock (s_offsetLock)
+            if (s_offsets.TryGetValue(path, out var existing) &&
+                existing.Length == info.Length && existing.Modified == info.LastWriteTimeUtc)
+                return existing.Blocks == null ? null : existing;
+
+        // Existing data may contain a legacy file. Fall back to the established decoder for
+        // older formats, or when the per-file offset index would be too large.
+        List<OfflineBlock>? blocks = null;
+        long bytes = 0;
+        using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            f.Position = 4;
+            if (f.ReadByte() == 4)
+            {
+                blocks = [];
+                foreach (var block in ScanOfflineBlocks(path))
+                {
+                    var m = block.Meta;
+                    bytes += 256L + 2L * (m.Measurement.Length + m.TagsCanonical.Length + m.Field.Length);
+                    if (bytes > OffsetEntryBudget) { blocks = null; break; }
+                    blocks.Add(block);
+                }
+            }
+        }
+
+        var next = new OffsetIndex(info.Length, info.LastWriteTimeUtc, blocks == null ? 128 : bytes, blocks);
+        lock (s_offsetLock)
+        {
+            if (s_offsets.Remove(path, out var old)) s_offsetBytes -= old.Bytes;
+            while (s_offsetBytes + next.Bytes > OffsetCacheBudget || s_offsets.Count >= 256)
+            {
+                var evicted = s_offsets.First();
+                s_offsets.Remove(evicted.Key);
+                s_offsetBytes -= evicted.Value.Bytes;
+            }
+            s_offsets[path] = next;
+            s_offsetBytes += next.Bytes;
+        }
+        return next.Blocks == null ? null : next;
+    }
+
+    private static List<SegmentColumn>? ReadIndexedColumns(string path, HashSet<string>? fields,
+        string? measurement, long? min, long? max, HashSet<string>? tags)
+    {
+        if (min == null && max == null && tags == null) return null;
+        try
+        {
+            var index = TryGetOffsetIndex(path);
+            if (index?.Blocks == null) return null;
+            var result = new List<SegmentColumn>();
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, 16 * 1024, FileOptions.RandomAccess);
+            using var reader = new BinaryReader(file, Encoding.UTF8);
+            foreach (var block in index.Blocks)
+            {
+                var m = block.Meta;
+                if (!ShouldReadColumn(fields, measurement, min, max, tags, m.Measurement, m.TagsCanonical, m.Field,
+                        m.MinTime, m.MaxTime)) continue;
+                file.Position = block.PayloadOffset;
+                result.Add(ReadColumnBody(reader, file, 4, path, index.Length, block.Ordinal,
+                    m.Measurement, m.TagsCanonical, m.Field, m.Kind, m.MinTime, m.MaxTime));
+            }
+            return result;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException)
+        {
+            QuarantineIfStructural(path, ex);
+            throw;
+        }
+    }
+
     public static List<SegmentColumn> ReadSegment(string path)
     {
         return ReadSegment(path, null);
@@ -184,6 +267,8 @@ public static class SegmentReader
         long? maxTimeNs,
         HashSet<string>? allowedTagsCanonical)
     {
+        var indexed = ReadIndexedColumns(path, requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical);
+        if (indexed != null) return indexed;
         var result = new List<SegmentColumn>();
         using var ms = OpenSegmentForSequentialRead(path, out var dataLength, out var fileLength);
         using var br = new BinaryReader(ms, Encoding.UTF8);
@@ -245,6 +330,82 @@ public static class SegmentReader
             result.Add(ReadColumnBody(br, ms, version, path, fileLength, i, m, tags, f, k, min, max));
         }
         return result;
+    }
+
+    internal sealed record OfflineBlock(string Path, int Ordinal, long Offset, long PayloadOffset, int Length,
+        SegmentColumnMeta Meta, bool StringPayload);
+
+    // One sequential metadata pass and a bounded CRC pass. Never load the entire input file.
+    internal static IEnumerable<OfflineBlock> ScanOfflineBlocks(string path)
+    {
+        var info = new FileInfo(path);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+            StreamingBufferBytes, FileOptions.SequentialScan);
+        var length = stream.Length;
+        if (length < 37) throw new InvalidDataException($"short segment: {path}");
+        VerifyLargeSegmentCrc(path, info, length);
+        using var br = new BinaryReader(stream, Encoding.UTF8);
+        if (br.ReadUInt32() != Magic || br.ReadByte() != 4)
+            throw new InvalidDataException($"offline repack requires v4 segment files: {path}");
+        var count = br.ReadInt32();
+        stream.Position = length - 20;
+        var bodyEnd = br.ReadInt64();
+        var footerBytes = br.ReadInt32();
+        if (br.ReadUInt32() != MetadataFooterMagic || count <= 0 || bodyEnd < 9 ||
+            footerBytes < 8 || bodyEnd != length - 20 - footerBytes)
+            throw new InvalidDataException($"invalid segment footer: {path}");
+        stream.Position = 9;
+        for (var i = 0; i < count; i++)
+        {
+            var offset = stream.Position;
+            var m = ReadString(br);
+            var tags = ReadString(br);
+            var f = ReadString(br);
+            var kind = (FieldKind)br.ReadByte();
+            var min = br.ReadInt64();
+            var max = br.ReadInt64();
+            var points = br.ReadInt32();
+            var payloadOffset = stream.Position;
+            var codecs = ReadCodecInfo(4, br);
+            var tl = br.ReadInt32();
+            if (tl < 0 || tl > bodyEnd - stream.Position) throw new InvalidDataException($"invalid timestamp payload: {path}");
+            SkipBytes(stream, tl);
+            var vl = br.ReadInt32();
+            if (vl < 0 || vl > bodyEnd - stream.Position) throw new InvalidDataException($"invalid value payload: {path}");
+            SkipBytes(stream, vl);
+            var stats = new BlockStats(br.ReadDouble(), br.ReadDouble(), br.ReadDouble(), br.ReadInt32());
+            if (stream.Position > bodyEnd || points <= 0 || min > max || !Enum.IsDefined(kind))
+                throw new InvalidDataException($"invalid block in {path}");
+            yield return new OfflineBlock(path, i, offset, payloadOffset, checked((int)(stream.Position - offset)),
+                new SegmentColumnMeta(m, tags, f, kind, min, max, points, stats,
+                    codecs.TimestampCodec, codecs.ValueCodec, codecs.TimestampCompression, codecs.ValueCompression),
+                kind == FieldKind.String);
+        }
+        if (stream.Position != bodyEnd) throw new InvalidDataException($"invalid segment column count: {path}");
+    }
+
+    internal static SegmentColumn DecodeOfflineBlock(OfflineBlock block, byte[] bytes)
+    {
+        using var stream = new MemoryStream(bytes, writable: false);
+        using var br = new BinaryReader(stream, Encoding.UTF8);
+        var m = ReadString(br); var tags = ReadString(br); var f = ReadString(br);
+        var kind = (FieldKind)br.ReadByte();
+        var min = br.ReadInt64(); var max = br.ReadInt64(); var points = br.ReadInt32();
+        var codecs = ReadCodecInfo(4, br);
+        byte[] Payload()
+        {
+            var length = br.ReadInt32();
+            if (length < 0 || length > stream.Length - stream.Position)
+                throw new InvalidDataException($"invalid encoded payload: {block.Path}");
+            return br.ReadBytes(length);
+        }
+        var tb = Payload();
+        var vb = Payload();
+        var ts = CompressionCodec.DecodeTimestamps(codecs.TimestampCodec, codecs.TimestampCompression, tb);
+        var vs = CompressionCodec.DecodeValues(kind, codecs.ValueCodec, codecs.ValueCompression, vb);
+        if (ts.Count != points || vs.Count != points || ts[0] != min || ts[^1] != max)
+            throw new InvalidDataException($"invalid decoded block: {block.Path}");
+        return new SegmentColumn(m, tags, f, kind, min, max, ts, vs);
     }
 
     /// <summary>Shared decode of one selected column's payload (codecs, blocks, cache, stats).</summary>
@@ -656,7 +817,7 @@ public static class SegmentReader
         return Encoding.UTF8.GetString(br.ReadBytes(len));
     }
 
-    private static SegmentColumnMeta ReadMetadataEntry(BinaryReader br)
+    internal static SegmentColumnMeta ReadMetadataEntry(BinaryReader br)
     {
         var measurement = ReadString(br);
         var tags = ReadString(br);

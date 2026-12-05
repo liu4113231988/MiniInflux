@@ -641,3 +641,21 @@ dotnet test .\MiniInflux.Tests\MiniInflux.Tests.csproj -nologo --no-restore
 ## 压测结果
 
 - 完整压测记录已拆分到 [benchmark.md](benchmark.md)。
+
+### 离线归并已导入的 MiniInflux 数据
+
+先停止对源目录写入的 MiniInflux 服务。对已经完成导入的完整数据目录运行：
+
+```powershell
+.\miniinfluxctl.exe repack --data "D:\MiniInflux\data" --output "D:\MiniInflux\data-repacked" --db ofm_tsdb --target-mib 256
+.\miniinfluxctl.exe validate data-dir --data "D:\MiniInflux\data-repacked"
+```
+
+不需要 InfluxDB、原备份或 `influx_inspect`。不原地覆盖；`--output` 必须是尚不存在的独立路径。
+`--db` 和 `--rp` 仅限制归并范围，未选中的数据库、保留策略仍完整复制到输出。
+输出所在卷要有足够空间容纳整库副本和正在归并的最大分片输出。命令会报告归并前后的文件数和字节数。
+确认验证结果及查询无误后，让服务指向新目录；原目录保留用于回退。
+
+普通导入也会在正式目录交付前按 shard 完成最终打包。目标值以实际编码后的 MiB 计算，
+默认 512，可选 1–512；目标不是最小文件大小，末尾或小分片可更小，单个不可拆的编码块也可超出目标。
+现有 v4 段格式不变，时间不重叠的编码块直接搬运，重叠块才解码合并。后台在线归并阈值不变。

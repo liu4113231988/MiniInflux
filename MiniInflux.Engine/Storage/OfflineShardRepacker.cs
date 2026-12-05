@@ -1,0 +1,386 @@
+using System.Text;
+using MiniInflux.Net10.Model;
+using Block = MiniInflux.Net10.Storage.SegmentReader.OfflineBlock;
+
+namespace MiniInflux.Net10.Storage;
+
+internal readonly record struct ShardRepackResult(int Shards, long FilesBefore, long FilesAfter, long BytesBefore, long BytesAfter);
+
+/// <summary>Final packing for a private staged offline directory; never call on the live data tree.</summary>
+internal static class OfflineShardRepacker
+{
+    internal const int DefaultTargetMiB = 512;
+    private const long WorkingBytes = 192L * 1024 * 1024;
+    private const int MaxCatalogBlocks = 500_000;
+    private const int MergePoints = 32 * 1024;
+    private readonly record struct Input(Block Block, int Precedence);
+
+    internal static ShardRepackResult Run(TsdbEngine engine, string? db, string? rp, int targetMiB, bool importOrdering = false, int catalogBlockLimit = MaxCatalogBlocks)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(targetMiB, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(targetMiB, 512);
+        var target = (long)targetMiB * 1024 * 1024;
+        var manifest = engine.Meta;
+        var manager = new ShardManager(engine.RootPath, manifest);
+        var dbs = manifest.ListDatabases().Where(name => db == null || name == db).ToArray();
+        if (db != null && dbs.Length == 0) throw new ArgumentException($"database not found: {db}");
+        if (rp != null && !dbs.Any(name => manifest.ListRetentionPolicies(name).Any(p => p.Name == rp)))
+            throw new ArgumentException($"retention policy not found: {rp}");
+
+        var shards = 0;
+        long before = 0, after = 0, bytesBefore = 0, bytesAfter = 0;
+        foreach (var name in dbs)
+        foreach (var policy in manifest.ListRetentionPolicies(name).Where(p => rp == null || p.Name == rp))
+        {
+            var ordered = manager.ListSegments(name, policy.Name).GroupBy(x => x.Shard.Id).ToDictionary(g => g.Key);
+            foreach (var shard in manifest.GetShards(name, policy.Name))
+            {
+                var dir = manager.ShardDir(name, policy.Name, shard.Id);
+                foreach (var file in shard.SegmentFiles)
+                    if (!File.Exists(Path.Combine(dir, file)))
+                        throw new IOException($"registered segment is missing: {name}/{policy.Name}/{shard.Id}/{file}");
+                if (!ordered.TryGetValue(shard.Id, out var entries)) continue;
+
+                var files = entries.Select(e => e.SegPath).ToArray();
+                if (importOrdering)
+                {
+                    // Flush append order is authoritative for freshly imported L0 segments,
+                    // even when multiple flushes get the same millisecond in the file name.
+                    files = files.Where(p => Path.GetFileName(p).StartsWith("l1-", StringComparison.Ordinal))
+                        .Concat(shard.SegmentFiles.Where(p => !p.StartsWith("l1-", StringComparison.Ordinal))
+                            .Select(p => Path.Combine(dir, p))).ToArray();
+                }
+                var size = files.Sum(path => new FileInfo(path).Length);
+                before += files.Length;
+                bytesBefore += size;
+                if (files.Length < 2)
+                {
+                    foreach (var _ in SegmentReader.ScanOfflineBlocks(files[0])) { }
+                    after += files.Length;
+                    bytesAfter += size;
+                    continue;
+                }
+
+                var drivePath = OperatingSystem.IsWindows() ? Path.GetPathRoot(files[0])! : dir;
+                using var writer = new PackedWriter(dir, target, new DriveInfo(drivePath));
+                using (var reader = new BlockSource())
+                    PackShard(files, writer, reader, catalogBlockLimit);
+
+                writer.Finish();
+                if (!manifest.ReplaceSegmentsInShard(name, policy.Name, shard.Id, files, writer.Paths))
+                    throw new IOException($"shard disappeared while repacking: {name}/{policy.Name}/{shard.Id}");
+                foreach (var path in files) File.Delete(path);
+                shards++;
+                after += writer.Paths.Count;
+                bytesAfter += writer.Paths.Sum(path => new FileInfo(path).Length);
+            }
+        }
+
+        // No retention pruning or tombstone retirement here. The copied catalog and tombstones
+        // remain authoritative; compaction never drops historical points based on wall clock time.
+        return new(shards, before, after, bytesBefore, bytesAfter);
+    }
+
+    private static void PackShard(string[] files, PackedWriter writer, BlockSource reader, int catalogBlockLimit)
+    {
+        // If the per-shard catalog cannot fit, spill descriptors by series/field hash. All
+        // blocks of the same field stay together; each bucket is processed in bounded memory.
+        var catalog = new BlockCatalog(catalogBlockLimit);
+        BinaryWriter[]? spill = null;
+        string? spillDir = null;
+        const int buckets = 64;
+
+        void AddSpill(Input input)
+        {
+            var m = input.Block.Meta;
+            var bucket = (int)((uint)HashCode.Combine(m.Measurement, m.TagsCanonical, m.Field) % buckets);
+            var w = spill![bucket];
+            w.Write(input.Precedence);
+            w.Write(input.Block.Ordinal);
+            w.Write(input.Block.Offset);
+            w.Write(input.Block.Length);
+            SegmentWriter.WriteMetadata(w, m);
+        }
+
+        try
+        {
+            for (var i = 0; i < files.Length; i++)
+            foreach (var block in SegmentReader.ScanOfflineBlocks(files[i]))
+            {
+                var input = new Input(block, i);
+                if (spill is null && catalog.TryAdd(input)) continue;
+                if (spill == null)
+                {
+                    spillDir = Path.Combine(Path.GetDirectoryName(files[0])!, ".repack-blocks-" + Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(spillDir);
+                    spill = new BinaryWriter[buckets];
+                    for (var b = 0; b < buckets; b++)
+                        spill[b] = new BinaryWriter(File.Create(Path.Combine(spillDir, b.ToString("D2"))));
+                    foreach (var previous in catalog.Groups.Values.SelectMany(x => x)) AddSpill(previous);
+                    catalog = new BlockCatalog(catalogBlockLimit);
+                }
+                AddSpill(input);
+            }
+            if (spill == null)
+            {
+                WriteCatalog(catalog, writer, reader);
+                return;
+            }
+            foreach (var w in spill) w.Dispose();
+            spill = null;
+            foreach (var path in Directory.EnumerateFiles(spillDir!).Order(StringComparer.Ordinal))
+            {
+                catalog = new BlockCatalog(catalogBlockLimit);
+                using var r = new BinaryReader(File.OpenRead(path));
+                while (r.BaseStream.Position < r.BaseStream.Length)
+                {
+                    var index = r.ReadInt32();
+                    var ordinal = r.ReadInt32();
+                    var offset = r.ReadInt64();
+                    var length = r.ReadInt32();
+                    var m = SegmentReader.ReadMetadataEntry(r);
+                    if (!catalog.TryAdd(new Input(new Block(files[index], ordinal, offset, 0, length, m,
+                            m.Kind == FieldKind.String), index)))
+                        throw new IOException("a repack bucket exceeds the offline block-index budget");
+                }
+                WriteCatalog(catalog, writer, reader);
+            }
+        }
+        finally
+        {
+            if (spill != null) foreach (var w in spill) w?.Dispose();
+            if (spillDir != null) Directory.Delete(spillDir, recursive: true);
+        }
+    }
+
+    private sealed class BlockCatalog(int blockLimit)
+    {
+        private long _bytes;
+        private int _count;
+        internal readonly Dictionary<(string M, string T, string F), List<Input>> Groups = [];
+
+        internal bool TryAdd(Input input)
+        {
+            var m = input.Block.Meta;
+            var size = 360L + 2L * (m.Measurement.Length + m.TagsCanonical.Length + m.Field.Length);
+            if (_count >= blockLimit || _bytes + size > WorkingBytes) return false;
+            _bytes += size;
+            _count++;
+            if (!Groups.TryGetValue((m.Measurement, m.TagsCanonical, m.Field), out var group))
+                Groups[(m.Measurement, m.TagsCanonical, m.Field)] = group = [];
+            group.Add(input);
+            return true;
+        }
+    }
+
+    private static void WriteCatalog(BlockCatalog catalog, PackedWriter writer, BlockSource reader)
+    {
+        foreach (var group in catalog.Groups.OrderBy(g => g.Key.M, StringComparer.Ordinal)
+                     .ThenBy(g => g.Key.T, StringComparer.Ordinal).ThenBy(g => g.Key.F, StringComparer.Ordinal))
+        {
+            var blocks = group.Value;
+            blocks.Sort(static (a, b) => a.Block.Meta.MinTime.CompareTo(b.Block.Meta.MinTime));
+            for (int start = 0, end; start < blocks.Count; start = end)
+            {
+                var max = blocks[start].Block.Meta.MaxTime;
+                end = start + 1;
+                while (end < blocks.Count && blocks[end].Block.Meta.MinTime <= max)
+                    max = Math.Max(max, blocks[end++].Block.Meta.MaxTime);
+
+                if (end == start + 1)
+                {
+                    var block = blocks[start].Block;
+                    writer.Append(reader.Read(block), block.Meta);
+                }
+                else
+                {
+                    MergeOverlap(blocks, start, end, reader, writer);
+                }
+            }
+        }
+    }
+
+    private static void MergeOverlap(List<Input> blocks, int start, int end, BlockSource reader, PackedWriter writer)
+    {
+        var first = blocks[start].Block.Meta;
+        var kind = first.Kind;
+        var timestamps = new List<long>(MergePoints);
+        var values = new List<FieldValue>(MergePoints);
+        long activeBytes = 0, outputBytes = 0;
+        var queue = new PriorityQueue<(Input Input, SegmentColumn Column, int At, long Bytes), long>();
+
+        void Flush()
+        {
+            if (timestamps.Count == 0) return;
+            writer.Append(new SegmentColumn(first.Measurement, first.TagsCanonical, first.Field, kind,
+                timestamps[0], timestamps[^1], timestamps, values));
+            timestamps.Clear();
+            values.Clear();
+            outputBytes = 0;
+        }
+
+        for (var cursor = start; cursor < end || queue.Count > 0;)
+        {
+            while (cursor < end && (!queue.TryPeek(out _, out var next) || blocks[cursor].Block.Meta.MinTime <= next))
+            {
+                var input = blocks[cursor++];
+                var b = input.Block;
+                if (b.Meta.Kind != kind) throw new InvalidDataException("conflicting field types in overlapping blocks");
+                var estimate = b.Meta.PointCount * 48L + b.Length;
+                if (estimate + activeBytes > WorkingBytes)
+                    throw new IOException("overlapping blocks exceed the offline memory budget");
+                var col = SegmentReader.DecodeOfflineBlock(b, reader.Read(b));
+                if (b.StringPayload) estimate += col.Values.Sum(v => 2L * (v.String?.Length ?? 0));
+                activeBytes += estimate;
+                if (activeBytes > WorkingBytes) throw new IOException("overlapping string blocks exceed the offline memory budget");
+                queue.Enqueue((input, col, 0, estimate), col.Timestamps[0]);
+            }
+            if (!queue.TryPeek(out _, out var ts)) continue;
+            FieldValue value = default;
+            var latest = (-1, -1);
+            while (queue.TryPeek(out _, out var at) && at == ts)
+            {
+                var item = queue.Dequeue();
+                var precedence = (item.Input.Precedence, item.Input.Block.Ordinal);
+                if (precedence.CompareTo(latest) >= 0)
+                {
+                    latest = precedence;
+                    value = item.Column.Values[item.At];
+                }
+                if (item.At + 1 < item.Column.Timestamps.Count)
+                {
+                    var next = item.Column.Timestamps[item.At + 1];
+                    if (next <= ts) throw new InvalidDataException("unordered timestamps in segment block");
+                    queue.Enqueue((item.Input, item.Column, item.At + 1, item.Bytes), next);
+                }
+                else activeBytes -= item.Bytes;
+            }
+            timestamps.Add(ts);
+            values.Add(value);
+            outputBytes += 48 + 2L * (value.String?.Length ?? 0);
+            if (timestamps.Count >= MergePoints || outputBytes >= 8L * 1024 * 1024) Flush();
+        }
+        Flush();
+    }
+
+    private sealed class BlockSource : IDisposable
+    {
+        private readonly Dictionary<string, FileStream> _open = new(StringComparer.Ordinal);
+
+        public byte[] Read(Block block)
+        {
+            if (block.Length > WorkingBytes) throw new IOException("encoded block exceeds offline memory budget");
+            if (!_open.TryGetValue(block.Path, out var file))
+            {
+                if (_open.Count == 64)
+                {
+                    var oldest = _open.First();
+                    _open.Remove(oldest.Key);
+                    oldest.Value.Dispose();
+                }
+                _open[block.Path] = file = new FileStream(block.Path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            }
+            file.Position = block.Offset;
+            var buf = new byte[block.Length];
+            file.ReadExactly(buf);
+            return buf;
+        }
+
+        public void Dispose()
+        {
+            foreach (var file in _open.Values) file.Dispose();
+            _open.Clear();
+        }
+    }
+
+    // v4 writer with actual encoded lengths. Only one encoded block and the output footer
+    // metadata are retained; CRC is streamed after patching the column count in the header.
+    private sealed class PackedWriter(string dir, long targetBytes, DriveInfo drive) : IDisposable
+    {
+        private readonly List<SegmentColumnMeta> _metadata = [];
+        private readonly byte[] _crcBuffer = new byte[128 * 1024];
+        private long _footerBytes;
+        private FileStream? _file;
+        private BinaryWriter? _binary;
+        private string? _path;
+        internal List<string> Paths { get; } = [];
+
+        public void Append(SegmentColumn column)
+        {
+            using var stream = new MemoryStream();
+            using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+            var meta = SegmentWriter.WriteColumn(writer, column);
+            Append(stream.GetBuffer().AsSpan(0, (int)stream.Length), meta);
+        }
+
+        public void Append(ReadOnlySpan<byte> body, SegmentColumnMeta meta)
+        {
+            var footerSize = 65L + Encoding.UTF8.GetByteCount(meta.Measurement)
+                + Encoding.UTF8.GetByteCount(meta.TagsCanonical) + Encoding.UTF8.GetByteCount(meta.Field);
+            if (_metadata.Count > 0 && _file!.Position + body.Length + _footerBytes + footerSize + 28 > targetBytes)
+                Finish();
+            if (_file == null)
+            {
+                // Leave a safety reserve while the current shard's source files are still present.
+                if (drive.AvailableFreeSpace < Math.Max(targetBytes, body.Length) + 128L * 1024 * 1024)
+                    throw new IOException("insufficient free disk space to repack shard");
+                var sequence = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                _path = Path.Combine(dir, $"l2-{sequence}-{Guid.NewGuid():N}.seg");
+                _file = new FileStream(_path + ".tmp", FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 128 * 1024);
+                _binary = new BinaryWriter(_file, Encoding.UTF8, leaveOpen: true);
+                _binary.Write(0x4D545344u);
+                _binary.Write((byte)4);
+                _binary.Write(0);
+            }
+            _binary!.Write(body);
+            _metadata.Add(meta);
+            _footerBytes += footerSize;
+        }
+
+        public void Finish()
+        {
+            if (_file == null) return;
+            var file = _file;
+            var writer = _binary!;
+            var path = _path!;
+            var footerAt = file.Position;
+            writer.Write(0x4D455441u);
+            writer.Write(_metadata.Count);
+            foreach (var meta in _metadata) SegmentWriter.WriteMetadata(writer, meta);
+            writer.Write(footerAt);
+            writer.Write(checked((int)(file.Position - footerAt - 8)));
+            writer.Write(0x4D455446u);
+            var length = file.Position;
+            file.Position = 5;
+            writer.Write(_metadata.Count);
+            writer.Flush();
+            file.Position = 0;
+            var crc = IncrementalCrc32.Create();
+            while (length > 0)
+            {
+                var count = (int)Math.Min(_crcBuffer.Length, length);
+                file.ReadExactly(_crcBuffer.AsSpan(0, count));
+                crc.Append(_crcBuffer.AsSpan(0, count));
+                length -= count;
+            }
+            writer.Write(crc.GetResult());
+            file.Flush(flushToDisk: true);
+            writer.Dispose();
+            file.Dispose();
+            File.Move(path + ".tmp", path);
+            Paths.Add(path);
+            _path = null;
+            _file = null;
+            _binary = null;
+            _metadata.Clear();
+            _footerBytes = 0;
+        }
+
+        public void Dispose()
+        {
+            _binary?.Dispose();
+            _file?.Dispose();
+            if (_path != null) File.Delete(_path + ".tmp");
+        }
+    }
+}

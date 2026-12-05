@@ -178,33 +178,7 @@ public static class SegmentWriter
                     bw.Write(columns.Count);
                     foreach (var column in columns)
                     {
-                        var kind = column.Kind;
-                        var ts = column.Timestamps;
-                        var vals = column.Values;
-                        TimestampEncodedBlock timestampBlock;
-                        using (WriteDiagnostics.Measure(WriteDiagnostics.Stage.TimestampEncode))
-                            timestampBlock = CompressionCodec.EncodeTimestampsAdaptive(ts);
-                        ValueEncodedBlock valueBlock;
-                        using (WriteDiagnostics.Measure(WriteDiagnostics.Stage.ValueEncode))
-                            valueBlock = CompressionCodec.EncodeValuesAdaptive(kind, vals);
-                        WriteString(bw, column.Measurement);
-                        WriteString(bw, column.TagsCanonical);
-                        WriteString(bw, column.Field);
-                        bw.Write((byte)kind);
-                        bw.Write(ts[0]); bw.Write(ts[^1]); bw.Write(ts.Count);
-                        bw.Write((byte)timestampBlock.Codec);
-                        bw.Write((byte)timestampBlock.Compression);
-                        bw.Write((byte)valueBlock.Codec);
-                        bw.Write((byte)valueBlock.Compression);
-                        bw.Write(timestampBlock.Payload.Length); bw.Write(timestampBlock.Payload);
-                        bw.Write(valueBlock.Payload.Length); bw.Write(valueBlock.Payload);
-                        // Block stats
-                        var stats = ComputeStats(kind, vals);
-                        bw.Write(stats.Min); bw.Write(stats.Max); bw.Write(stats.Sum); bw.Write(stats.Count);
-                        metas.Add(new SegmentColumnMeta(
-                            column.Measurement, column.TagsCanonical, column.Field, kind,
-                            ts[0], ts[^1], ts.Count, new BlockStats(stats.Min, stats.Max, stats.Sum, stats.Count),
-                            timestampBlock.Codec, valueBlock.Codec, timestampBlock.Compression, valueBlock.Compression));
+                        metas.Add(WriteColumn(bw, column));
                     }
 
                     var metadataOffset = ms.Position;
@@ -242,6 +216,37 @@ public static class SegmentWriter
         }
     }
 
+    internal static SegmentColumnMeta WriteColumn(BinaryWriter bw, SegmentColumn column)
+    {
+        var kind = column.Kind;
+        var ts = column.Timestamps;
+        var vals = column.Values;
+        TimestampEncodedBlock timestampBlock;
+        using (WriteDiagnostics.Measure(WriteDiagnostics.Stage.TimestampEncode))
+            timestampBlock = CompressionCodec.EncodeTimestampsAdaptive(ts);
+        ValueEncodedBlock valueBlock;
+        using (WriteDiagnostics.Measure(WriteDiagnostics.Stage.ValueEncode))
+            valueBlock = CompressionCodec.EncodeValuesAdaptive(kind, vals);
+        WriteString(bw, column.Measurement);
+        WriteString(bw, column.TagsCanonical);
+        WriteString(bw, column.Field);
+        bw.Write((byte)kind);
+        bw.Write(ts[0]); bw.Write(ts[^1]); bw.Write(ts.Count);
+        bw.Write((byte)timestampBlock.Codec);
+        bw.Write((byte)timestampBlock.Compression);
+        bw.Write((byte)valueBlock.Codec);
+        bw.Write((byte)valueBlock.Compression);
+        bw.Write(timestampBlock.Payload.Length); bw.Write(timestampBlock.Payload);
+        bw.Write(valueBlock.Payload.Length); bw.Write(valueBlock.Payload);
+        // Block stats
+        var stats = ComputeStats(kind, vals);
+        bw.Write(stats.Min); bw.Write(stats.Max); bw.Write(stats.Sum); bw.Write(stats.Count);
+        return new SegmentColumnMeta(
+            column.Measurement, column.TagsCanonical, column.Field, kind,
+            ts[0], ts[^1], ts.Count, new BlockStats(stats.Min, stats.Max, stats.Sum, stats.Count),
+            timestampBlock.Codec, valueBlock.Codec, timestampBlock.Compression, valueBlock.Compression);
+    }
+
     private static (double Min, double Max, double Sum, int Count) ComputeStats(FieldKind kind, IReadOnlyList<FieldValue> vals)
     {
         if (vals.Count == 0) return (0, 0, 0, 0);
@@ -268,7 +273,7 @@ public static class SegmentWriter
     private static void WriteString(BinaryWriter bw, string v)
     { var b = Encoding.UTF8.GetBytes(v); bw.Write(b.Length); bw.Write(b); }
 
-    private static void WriteMetadata(BinaryWriter bw, SegmentColumnMeta meta)
+    internal static void WriteMetadata(BinaryWriter bw, SegmentColumnMeta meta)
     {
         WriteString(bw, meta.Measurement);
         WriteString(bw, meta.TagsCanonical);

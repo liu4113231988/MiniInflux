@@ -24,7 +24,8 @@ internal static class InfluxPortableImport
     internal sealed record Plan(string Manifest, IReadOnlyList<Shard> Shards, IReadOnlyDictionary<string, string> Defaults);
     internal readonly record struct Result(string Manifest, string Data, int Shards, long FieldValues, bool DryRun);
 
-    internal static Result Import(string source, string target, string inspector, MiniInfluxOptions options, bool dryRun, string? database = null)
+    internal static Result Import(string source, string target, string inspector, MiniInfluxOptions options, bool dryRun, string? database = null,
+        int targetMiB = OfflineShardRepacker.DefaultTargetMiB)
     {
         if (!Path.IsPathFullyQualified(inspector) || !File.Exists(inspector))
             throw new ArgumentException("--influx-inspect must be the absolute path to an installed InfluxDB 1.12 influx_inspect executable");
@@ -91,8 +92,9 @@ internal static class InfluxPortableImport
                         Directory.Delete(extractPath, recursive: true);
                     }
                 }
-                foreach (var (db, rp) in plan.Shards.Select(s => (s.Database, s.Policy)).Distinct())
-                    engine.CompactImportSegments(db, rp, finish: true);
+                engine.FlushAll();
+                OfflineShardRepacker.Run(engine, null, null, targetMiB, importOrdering: true);
+                engine.Meta.Save();
                 if (!engine.Health.WriteAvailable || engine.Health.FailureCount != 0)
                     throw new IOException("MiniInflux storage reported a failure while importing");
             }

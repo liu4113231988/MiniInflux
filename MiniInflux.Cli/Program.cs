@@ -23,7 +23,7 @@ internal static class CliEntryPoint
             var options = CommandLineOptions.Parse(args);
             // Import validates that --data is outside the source backup before creating
             // the sibling lock file. Other commands keep the common offline lock.
-            using var dataDirectoryLock = string.Equals(args[0].Trim(), "import", StringComparison.OrdinalIgnoreCase)
+            using var dataDirectoryLock = (args[0].Trim().ToLowerInvariant() is "import" or "repack")
                 ? null : DataDirectoryLock.Acquire(options.DataPath);
             var exitCode = ManagementCli.TryRun(args, options, Console.Out, Console.Error);
             if (!exitCode.HasValue)

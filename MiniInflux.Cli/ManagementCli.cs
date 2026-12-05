@@ -27,6 +27,7 @@ public static class ManagementCli
             "validate" => RunValidate(commandArgs, options, output, error),
             "repair" => RunRepair(commandArgs, options, output, error),
             "compact" => RunCompact(commandArgs, options, output, error),
+            "repack" => RunRepack(commandArgs, options, output, error),
             "backup" => RunBackup(commandArgs, options, output, error),
             "restore" => RunRestore(commandArgs, options, output, error),
             "import" => RunImport(commandArgs, options, output, error),
@@ -38,7 +39,7 @@ public static class ManagementCli
     private static readonly HashSet<string> KnownOptions = new(StringComparer.OrdinalIgnoreCase)
     {
         "--data", "--format", "--path", "--points", "--concurrency", "--dry-run",
-        "--db", "--measurement", "--help", "-h", "--influx-inspect",
+        "--db", "--measurement", "--help", "-h", "--influx-inspect", "--output", "--rp", "--target-mib",
         // Global storage/WAL overrides parsed by CommandLineOptions.
         "--flush-threshold", "--wal-fsync", "--wal-fsync-interval-ms", "--wal-sync-on-write", "--wal-max-file-bytes",
         "--storage-max-series-per-database", "--storage-max-fields-per-measurement",
@@ -772,6 +773,134 @@ public static class ManagementCli
         }
     }
 
+    private static int ParseRepackTarget(string[] args)
+    {
+        if (!TryGetOption(args, "--target-mib", out var size)) return OfflineShardRepacker.DefaultTargetMiB;
+        if (!int.TryParse(size, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture,
+                out var mib) || mib is < 1 or > 512)
+            throw new ArgumentException("--target-mib must be an integer from 1 through 512");
+        return mib;
+    }
+
+    private static int RunRepack(string[] args, MiniInfluxOptions options, TextWriter output, TextWriter error)
+    {
+        const string usage = "Usage: miniinfluxctl repack --data EXISTING_DIR --output NEW_DIR [--db NAME [--rp NAME]] [--target-mib 1..512] [--format text|json]";
+        if (HasFlag(args, "--help") || HasFlag(args, "-h")) { output.WriteLine(usage); return 0; }
+        var format = ParseBenchmarkFormat(args);
+        if (!TryGetOption(args, "--data", out var sourceArg) || !TryGetOption(args, "--output", out var destArg)
+            || HasFlag(args, "--dry-run") || format is not ("text" or "json"))
+        {
+            error.WriteLine(usage);
+            return 2;
+        }
+        try
+        {
+            var db = TryGetOption(args, "--db", out var selectedDb) ? selectedDb : null;
+            var rp = TryGetOption(args, "--rp", out var selectedRp) ? selectedRp : null;
+            if (rp != null && db == null) throw new ArgumentException("--rp requires --db");
+            if (db != null) IdentifierValidator.ValidateDatabaseName(db);
+            if (rp != null) IdentifierValidator.ValidateRetentionPolicyName(rp);
+            var mib = ParseRepackTarget(args);
+            var source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(sourceArg));
+            var target = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destArg));
+            var parent = Path.GetDirectoryName(target) ?? throw new ArgumentException("--output cannot be a filesystem root");
+
+            static bool Inside(string outer, string inner)
+            {
+                var relative = Path.GetRelativePath(outer, inner);
+                return !Path.IsPathRooted(relative) && relative != ".." &&
+                    !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+            }
+            if (Inside(source, target) || Inside(target, source))
+                throw new ArgumentException("--data and --output must be separate, non-nested directories");
+            foreach (var root in new[] { source, target })
+                for (string? part = root; part != null; part = Path.GetDirectoryName(part))
+                    if (Path.Exists(part) && File.GetAttributes(part).HasFlag(FileAttributes.ReparsePoint))
+                        throw new ArgumentException($"junctions and symbolic links are not supported: {part}");
+
+            using var sourceLock = DataDirectoryLock.Acquire(source);
+            // Reject a pending restore on either side; never consume recovery state here.
+            if (new[] { source, target }.Any(p => Path.Exists(p + ".restore-pending") || Path.Exists(p + ".restore-previous")))
+                throw new ArgumentException("complete or resolve the pending restore before repacking");
+            if (!Directory.Exists(source) || !File.Exists(Path.Combine(source, "meta", "manifest.json")) || !Manifest.CanLoad(source))
+                throw new ArgumentException("--data must be an existing MiniInflux data directory with a readable manifest");
+            if (Path.Exists(target)) throw new ArgumentException("--output must not already exist");
+            using var targetLock = DataDirectoryLock.Acquire(target);
+            if (Path.Exists(target)) throw new ArgumentException("--output must not already exist");
+
+            Directory.CreateDirectory(parent);
+            var stage = Path.Combine(parent, ".miniinflux-repack-" + Guid.NewGuid().ToString("N"));
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            ShardRepackResult result;
+            long copyMilliseconds;
+            try
+            {
+                CopyRepackTree(source, stage);
+                copyMilliseconds = clock.ElapsedMilliseconds;
+                using (var engine = OpenOfflineEngine(stage, options))
+                {
+                    var recovery = engine.Recover();
+                    if (recovery.SegmentsCorrupted > 0 || recovery.SchemaConflictsSkipped > 0)
+                        throw new InvalidDataException("source has corrupt segments or WAL field conflicts; use validate data-dir first");
+                    engine.FlushAll();
+                    result = OfflineShardRepacker.Run(engine, db, rp, mib);
+                    if (!engine.Health.WriteAvailable || engine.Health.FailureCount != 0)
+                        throw new IOException("MiniInflux storage reported a failure while repacking");
+                    // Synchronize manifest backup with final inputs after all shard swaps.
+                    engine.Meta.Save();
+                }
+                Directory.Move(stage, target);
+            }
+            finally { DeleteDirectoryBestEffort(stage); }
+
+            if (format == "json")
+            {
+                var report = new CliRepackResult
+                {
+                    DataPath = source, OutputPath = target, ShardsRepacked = result.Shards,
+                    FilesBefore = result.FilesBefore, FilesAfter = result.FilesAfter,
+                    BytesBefore = result.BytesBefore, BytesAfter = result.BytesAfter,
+                    CopyMilliseconds = copyMilliseconds, TotalMilliseconds = clock.ElapsedMilliseconds
+                };
+                output.WriteLine(JsonSerializer.Serialize(report, CliJsonContext.Default.CliRepackResult));
+            }
+            else
+            {
+                output.WriteLine("repack complete");
+                output.WriteLine($"data_path={source}");
+                output.WriteLine($"output_path={target}");
+                output.WriteLine($"shards_repacked={result.Shards}");
+                output.WriteLine($"files_before={result.FilesBefore}");
+                output.WriteLine($"files_after={result.FilesAfter}");
+                output.WriteLine($"bytes_before={result.BytesBefore}");
+                output.WriteLine($"bytes_after={result.BytesAfter}");
+                output.WriteLine($"copy_ms={copyMilliseconds}");
+                output.WriteLine($"total_ms={clock.ElapsedMilliseconds}");
+            }
+            return 0;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or
+            InvalidOperationException or UnauthorizedAccessException or OverflowException or JsonException)
+        {
+            error.WriteLine($"offline repack failed: {ex.Message}");
+            return 2;
+        }
+    }
+
+    private static void CopyRepackTree(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var path in Directory.EnumerateFileSystemEntries(source))
+        {
+            var attributes = File.GetAttributes(path);
+            if (attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException($"refusing to copy a symbolic link or junction: {path}");
+            var target = Path.Combine(destination, Path.GetFileName(path));
+            if (attributes.HasFlag(FileAttributes.Directory)) CopyRepackTree(path, target);
+            else File.Copy(path, target);
+        }
+    }
+
     private static int RunCompact(string[] args, MiniInfluxOptions options, TextWriter output, TextWriter error)
     {
         var dataPath = ResolveDataPath(args, options);
@@ -983,7 +1112,7 @@ public static class ManagementCli
 
     private static int RunImport(string[] args, MiniInfluxOptions options, TextWriter output, TextWriter error)
     {
-        const string usage = "Usage: miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--db NAME] [--dry-run]";
+        const string usage = "Usage: miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--db NAME] [--target-mib 1..512] [--dry-run]";
         if (HasFlag(args, "--help") || HasFlag(args, "-h"))
         {
             output.WriteLine(usage);
@@ -1005,7 +1134,7 @@ public static class ManagementCli
         try
         {
             var database = TryGetOption(args, "--db", out var name) ? name : null;
-            var result = InfluxPortableImport.Import(source, target, inspector, options, HasFlag(args, "--dry-run"), database);
+            var result = InfluxPortableImport.Import(source, target, inspector, options, HasFlag(args, "--dry-run"), database, ParseRepackTarget(args));
             if (format == "json")
             {
                 using var bytes = new MemoryStream();
@@ -1053,7 +1182,8 @@ public static class ManagementCli
         output.WriteLine("  inspect       Inspect internal storage files (segment, wal, manifest, schema, tombstone).");
         output.WriteLine("  validate      Validate data directory integrity.");
         output.WriteLine("  repair        Recover from WAL and scan segments for corruption.");
-        output.WriteLine("  compact       Run full compaction across all shards.");
+        output.WriteLine("  compact       Run threshold-based compaction across all shards.");
+        output.WriteLine("  repack        Pack imported segments into a new offline data directory.");
         output.WriteLine("  backup        Create or verify a backup.");
         output.WriteLine("  restore       Prepare a backup for restore (requires restart).");
         output.WriteLine("  import        Import an InfluxDB portable backup into a new data directory.");
@@ -1097,6 +1227,7 @@ public static class ManagementCli
         output.WriteLine("  miniinfluxctl repair [--data PATH] [--dry-run] [--format text|json]");
         output.WriteLine("    Replay WAL and scan segments. --dry-run clones data to a temp dir first.");
         output.WriteLine();
+        output.WriteLine("  miniinfluxctl repack --data EXISTING_DIR --output NEW_DIR [--db NAME [--rp NAME]] [--target-mib 1..512] [--format text|json]");
         output.WriteLine("  miniinfluxctl compact [--data PATH] [--dry-run] [--format text|json]");
         output.WriteLine("    Flush buffer and merge segments across all shards. --dry-run clones data first.");
         output.WriteLine();
@@ -1110,7 +1241,7 @@ public static class ManagementCli
         output.WriteLine("    Prepare a backup at DIR for restore. The server must be restarted to apply.");
         output.WriteLine("    --dry-run validates the backup without preparing the restore.");
         output.WriteLine();
-        output.WriteLine("  miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--db NAME] [--dry-run] [--format text|json]");
+        output.WriteLine("  miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--db NAME] [--target-mib 1..512] [--dry-run] [--format text|json]");
         output.WriteLine("    Use the matching official InfluxDB 1.12 influx_inspect decoder; no InfluxDB server is required.");
         output.WriteLine("    Imports recorded data only. Dry run imports and validates in staging, then discards it.");
         return 0;
