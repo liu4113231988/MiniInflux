@@ -8,6 +8,7 @@ using System.Text.Json.Serialization;
 [JsonSerializable(typeof(CliValidateDataDirResult))]
 [JsonSerializable(typeof(CliRepairResult))]
 [JsonSerializable(typeof(CliCompactResult))]
+[JsonSerializable(typeof(CliRepackResult))]
 [JsonSerializable(typeof(CliBackupCreateResult))]
 [JsonSerializable(typeof(CliBackupVerifyResult))]
 [JsonSerializable(typeof(CliRestoreResult))]

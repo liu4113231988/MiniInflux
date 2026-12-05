@@ -265,3 +265,18 @@ public sealed class CliRestoreResult
     public bool ChangesApplied { get; set; }
     public bool RestartRequired { get; set; }
 }
+
+public sealed class CliRepackResult
+{
+    public int SchemaVersion { get; set; } = 1;
+    public string Command { get; set; } = "repack";
+    public string DataPath { get; set; } = "";
+    public string OutputPath { get; set; } = "";
+    public int ShardsRepacked { get; set; }
+    public long FilesBefore { get; set; }
+    public long FilesAfter { get; set; }
+    public long BytesBefore { get; set; }
+    public long BytesAfter { get; set; }
+    public long CopyMilliseconds { get; set; }
+    public long TotalMilliseconds { get; set; }
+}

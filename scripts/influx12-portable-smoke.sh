@@ -111,6 +111,13 @@ if ((segments > 4)); then
     exit 1
 fi
 echo "Compacted bulk import: $segments autogen segments"
+# The standalone CLI must work from imported data with no InfluxDB executable or source backup
+# argument, leave every source file unchanged, and create a bootable new destination.
+(cd "$tmp/plant-only"; find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$tmp/import-before.sha256"
+run_cli repack --data "$tmp/plant-only" --output "$tmp/repacked" --db plant --target-mib 256 --format json |
+    jq -e '.Command == "repack" and .FilesAfter <= .FilesBefore' >/dev/null
+(cd "$tmp/plant-only"; sha256sum -c "$tmp/import-before.sha256")
+
 if run_cli import influxdb-portable --path "$tmp/portable" --db missing --data "$tmp/missing" --influx-inspect "$inspect"; then
     echo 'Importer accepted a database missing from the manifest' >&2
     exit 1
@@ -139,7 +146,7 @@ if run_cli import influxdb-portable --path "$tmp/corrupt" --data "$tmp/rejected"
 fi
 test ! -d "$tmp/rejected" || test -z "$(ls -A "$tmp/rejected")"
 
-DOTNET_ENVIRONMENT=Development MINI_INFLUX_DATA="$tmp/plant-only" \
+DOTNET_ENVIRONMENT=Development MINI_INFLUX_DATA="$tmp/repacked" \
     Http__BindAddress="127.0.0.1:$mini_port" dotnet "$server" >"$tmp/mini.log" 2>&1 &
 mini_pid=$!
 wait_ready "http://127.0.0.1:$mini_port/health"
