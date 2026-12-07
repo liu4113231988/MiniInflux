@@ -787,6 +787,25 @@ adminApi.MapGet("/databases", (HttpRequest request) =>
     return Results.Json(payload, AppJsonContext.Default.ListAdminDatabaseSummary);
 });
 
+adminApi.MapGet("/series", (HttpRequest request, string? db, string? measurement, string? tagKey, string? tagValue,
+    int? limit, int? offset) =>
+{
+    if (!EnsureAuthorized(request, options, authenticationGuard, runtimeLogger, out var authResult, requiredPermission: "read"))
+        return authResult;
+    if (db == null || !IdentifierValidator.IsValidDatabaseName(db))
+        return Results.BadRequest(new ErrorResponse("invalid database name"));
+    if (string.IsNullOrEmpty(tagKey) != (tagValue == null))
+        return Results.BadRequest(new ErrorResponse("tag key and value must be specified together"));
+
+    var size = Math.Clamp(limit ?? 100, 1, 500);
+    var names = string.IsNullOrEmpty(measurement) ? engine.ListMeasurements(db) : [measurement];
+    var page = names.SelectMany(name =>
+            string.IsNullOrEmpty(tagKey) ? engine.ListSeries(db, name) : engine.Meta.GetSeriesForTagValue(db, name, tagKey, tagValue!),
+            (name, tags) => new SeriesKey(name, tags))
+        .Skip(Math.Max(0, offset ?? 0)).Take(size + 1).Select(key => key.DisplayKey()).ToArray();
+    return Results.Json(new AdminSeriesPage(page.Take(size).ToArray(), page.Length > size), AppJsonContext.Default.AdminSeriesPage);
+});
+
 adminApi.MapGet("/continuous-queries", (HttpRequest request) =>
 {
     if (!EnsureAuthorized(request, options, authenticationGuard, runtimeLogger, out var authResult, requiredPermission: "read"))

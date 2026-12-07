@@ -61,6 +61,11 @@ public sealed class Manifest
 {
     private readonly string _path;
     private readonly object _lock = new();
+    // Cache modest sorted catalogs for repeated pages without changing the write-time hash index.
+    private const int MaxCachedSeriesLists = 16;
+    private const int MaxCachedSeriesPerList = 16_384;
+    private sealed class SeriesOrder { public IReadOnlyList<string>? Rows; }
+    private readonly Dictionary<HashSet<string>, SeriesOrder> _seriesOrders = new();
     private ManifestData _data = new();
     private bool _dirty;
     private readonly ILogger? _logger;
@@ -496,7 +501,11 @@ public sealed class Manifest
                 // Series index
                 if (!dbInfo.SeriesIndex.TryGetValue(meas, out var seriesSet))
                 { seriesSet = new(StringComparer.Ordinal); dbInfo.SeriesIndex[meas] = seriesSet; }
-                changed |= seriesSet.Add(tagsCanon);
+                if (seriesSet.Add(tagsCanon))
+                {
+                    changed = true;
+                    _seriesOrders.Remove(seriesSet);
+                }
 
                 // Tag inverted index
                 if (!dbInfo.TagIndex.TryGetValue(meas, out var tagMap))
@@ -526,13 +535,25 @@ public sealed class Manifest
     public IReadOnlyList<string> GetSeries(string db, string? measurement)
     {
         string[] snapshot;
+        HashSet<string>? source = null;
+        SeriesOrder? cache = null;
         lock (_lock)
         {
             if (!_data.Databases.TryGetValue(db, out var dbInfo)) return [];
             if (measurement != null)
             {
-                if (!dbInfo.SeriesIndex.TryGetValue(measurement, out var s)) return [];
-                snapshot = s.ToArray();
+                if (!dbInfo.SeriesIndex.TryGetValue(measurement, out source)) return [];
+                if (source.Count <= MaxCachedSeriesPerList)
+                {
+                    if (!_seriesOrders.TryGetValue(source, out cache))
+                    {
+                        if (_seriesOrders.Count >= MaxCachedSeriesLists)
+                            _seriesOrders.Remove(_seriesOrders.First().Key);
+                        _seriesOrders[source] = cache = new SeriesOrder();
+                    }
+                    if (cache.Rows != null) return cache.Rows;
+                }
+                snapshot = source.ToArray();
             }
             else
             {
@@ -540,7 +561,14 @@ public sealed class Manifest
             }
         }
 
-        return snapshot.Distinct(StringComparer.Ordinal).Order().ToArray();
+        if (source == null) return snapshot.Distinct(StringComparer.Ordinal).Order().ToArray();
+        Array.Sort(snapshot, StringComparer.CurrentCulture);
+        if (cache == null) return snapshot;
+        var result = Array.AsReadOnly(snapshot);
+        lock (_lock)
+            if (_seriesOrders.TryGetValue(source, out var current) && ReferenceEquals(cache, current))
+                current.Rows = result;
+        return result;
     }
 
     public int GetTagValueCardinality(string db, string? measurement, string? tagKey)
@@ -687,7 +715,7 @@ public sealed class Manifest
         lock (_lock)
         {
             if (!_data.Databases.TryGetValue(db, out var dbInfo)) return;
-            dbInfo.SeriesIndex.Remove(measurement);
+            if (dbInfo.SeriesIndex.Remove(measurement, out var removed)) _seriesOrders.Remove(removed);
             dbInfo.TagIndex.Remove(measurement);
             dbInfo.TagSeriesIndex.Remove(measurement);
             // Indexes are in-memory only; nothing to persist.
@@ -699,8 +727,9 @@ public sealed class Manifest
         lock (_lock)
         {
             if (!_data.Databases.TryGetValue(db, out var dbInfo)) return;
-            if (dbInfo.SeriesIndex.TryGetValue(measurement, out var series))
-                series.RemoveWhere(tagsCanonicalSet.Contains);
+            if (dbInfo.SeriesIndex.TryGetValue(measurement, out var series) &&
+                series.RemoveWhere(tagsCanonicalSet.Contains) > 0)
+                _seriesOrders.Remove(series);
 
             // Rebuild tag indexes for the measurement from remaining series keys.
             dbInfo.TagIndex.Remove(measurement);

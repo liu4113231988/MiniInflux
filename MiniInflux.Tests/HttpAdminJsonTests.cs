@@ -54,5 +54,28 @@ public sealed class HttpAdminJsonTests : IClassFixture<MiniInfluxAppFactory>
         Assert.Equal(["alpha,host=a", "alpha,host=b"], await Query("catalog_a", "SHOW SERIES LIMIT 2 OFFSET 0"));
         Assert.Equal(["zeta,host=c"], await Query("catalog_a", "SHOW SERIES LIMIT 2 OFFSET 2"));
         Assert.Equal(["other,host=a"], await Query("catalog_b", "SHOW SERIES LIMIT 2 OFFSET 0"));
+
+        async Task<(string[] Keys, bool HasNext)> SeriesPage(string parameters)
+        {
+            using var response = await client.GetAsync("/admin/api/series?" + parameters);
+            response.EnsureSuccessStatusCode();
+            using var payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var root = payload.RootElement;
+            return (root.GetProperty("keys").EnumerateArray().Select(key => key.GetString()!).ToArray(),
+                root.GetProperty("hasNext").GetBoolean());
+        }
+
+        var page = await SeriesPage("db=catalog_a&measurement=alpha&limit=1");
+        Assert.Equal(["alpha,host=a"], page.Keys);
+        Assert.True(page.HasNext);
+        var filtered = await SeriesPage("db=catalog_a&measurement=alpha&tagKey=host&tagValue=b");
+        Assert.Equal(["alpha,host=b"], filtered.Keys);
+        Assert.False(filtered.HasNext);
+        Assert.Empty((await SeriesPage("db=catalog_b&measurement=alpha")).Keys);
+
+        using var newSeries = new StringContent("alpha,host=0 value=1i 1", Encoding.UTF8, "text/plain");
+        using var write = await client.PostAsync("/write?db=catalog_a&precision=ns", newSeries);
+        Assert.Equal(HttpStatusCode.NoContent, write.StatusCode);
+        Assert.Equal(["alpha,host=0"], (await SeriesPage("db=catalog_a&measurement=alpha&limit=1")).Keys);
     }
 }

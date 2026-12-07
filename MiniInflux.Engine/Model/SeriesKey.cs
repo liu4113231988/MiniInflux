@@ -85,6 +85,12 @@ public readonly record struct SeriesKey(string Measurement, string TagsCanonical
         ? string.Join(",", DecodeTags(s).Select(kv => $"{EscapeTag(kv.Key)}={EscapeTag(kv.Value)}"))
         : s;
 
+    public string DisplayKey()
+    {
+        var tags = DisplayTags(TagsCanonical);
+        return string.IsNullOrWhiteSpace(tags) ? Measurement : $"{Measurement},{tags}";
+    }
+
     private static string EscapeTag(string tag) =>
         tag.Replace("\\", "\\\\").Replace(",", "\\,").Replace("=", "\\=").Replace(" ", "\\ ");
 }

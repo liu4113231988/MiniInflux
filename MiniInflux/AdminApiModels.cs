@@ -73,6 +73,10 @@ public sealed class AdminRetentionPolicySummary
     public long SizeBytes { get; set; }
 }
 
+public sealed record AdminSeriesPage(
+    [property: JsonPropertyName("keys")] string[] Keys,
+    [property: JsonPropertyName("hasNext")] bool HasNext);
+
 public sealed class AdminContinuousQuerySummary
 {
     [JsonPropertyName("database")]

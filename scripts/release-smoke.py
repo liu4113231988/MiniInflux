@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -24,6 +25,11 @@ cli = args.cli.resolve()
 with tempfile.TemporaryDirectory() as temp:
     # Windows TEMP can use an 8.3 alias; assert against the resolved directory.
     root = Path(temp).resolve(strict=True)
+    for directory in ("data", "web-admin", "wwwroot"):
+        assert not (server.parent / directory).exists(), f"unexpected published directory: {directory}"
+    standalone = root / "standalone"
+    standalone.mkdir()
+    server = Path(shutil.copy2(server, standalone / server.name))
     with socket.socket() as bind:
         bind.bind(("127.0.0.1", 0))
         port = bind.getsockname()[1]
@@ -72,6 +78,14 @@ with tempfile.TemporaryDirectory() as temp:
             with urlopen(url + "/ping", timeout=10) as response:
                 assert response.status == 204
                 assert response.headers["X-Influxdb-Version"] == args.version + ".0", response.headers
+            with urlopen(url + "/admin", timeout=10) as response:
+                assert response.headers.get_content_type() == "text/html"
+                assets = re.findall(r'(?:src|href)="(/admin/assets/[^"]+)"', response.read().decode("utf-8"))
+            for extension, content_type in ((".js", "text/javascript"), (".css", "text/css")):
+                asset = next(path for path in assets if path.endswith(extension))
+                with urlopen(url + asset, timeout=10) as response:
+                    assert response.headers.get_content_type() == content_type
+                    assert response.read(), asset
             subprocess.run([str(server), "--healthcheck"], cwd=root, env=env, check=True, timeout=15)
             request = Request(url + "/write?db=smoke&precision=ns",
                               data=b"pump,host=a value=9007199254740993i 1764762000000000123")

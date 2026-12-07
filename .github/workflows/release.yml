@@ -37,6 +37,16 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build embedded admin console
+        working-directory: MiniInflux/web-admin
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw "Admin dependencies failed to install" }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { throw "Admin build failed" }
       - name: Ensure Linux Native AOT toolchain
         if: runner.os == 'Linux'
         shell: bash

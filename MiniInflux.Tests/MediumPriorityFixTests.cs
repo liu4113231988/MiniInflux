@@ -164,6 +164,53 @@ public class MediumPriorityFixTests : IDisposable
         Assert.Equal(128.0, row[value]);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RawDescLimit_FilteredAndGroupedRows_UseBoundedPages(bool flush)
+    {
+        using var engine = new TsdbEngine(_testDir, flushThreshold: 100_000, walFsync: false,
+            flushIntervalMs: 0, compactionIntervalMs: 0, maxQueryMemoryBytes: 64 * 1024);
+        var points = new List<Point>();
+        for (var i = 0; i < 2000; i++)
+        {
+            var point = Point("INDEX", "value", i, i < 1000 ? "a" : "b", 2000);
+            point.Tags["source"] = $"{i:0000}";
+            point.Fields["keep"] = FieldValue.FromInteger(i % 43 == 0 ? 1 : 0);
+            points.Add(point);
+        }
+        await engine.WriteAsync("testdb", "autogen", points);
+        if (flush) engine.FlushAll();
+
+        // Override a matching field without rewriting the selected field.
+        var update = Point("INDEX", "keep", 0, "a", 2000);
+        update.Tags["source"] = "0043";
+        update.Fields["keep"] = FieldValue.FromInteger(0);
+        await engine.WriteAsync("testdb", "autogen", [update]);
+
+        var executor = new QueryExecutor(maxQueryMemoryBytes: 64 * 1024);
+        var grouped = executor.ExecuteWithReport(engine, "testdb",
+            "SELECT value FROM \"INDEX\" WHERE keep > 0 GROUP BY host ORDER BY time DESC LIMIT 2 OFFSET 1");
+        Assert.Null(grouped.Response.Results[0].Error);
+        Assert.Collection(grouped.Response.Results[0].Series!,
+            first =>
+            {
+                Assert.Equal("a", first.Tags!["host"]);
+                Assert.Equal([86.0, 129.0], first.Values.Select(row => (double)row[^1]!));
+            },
+            second =>
+            {
+                Assert.Equal("b", second.Tags!["host"]);
+                Assert.Equal([1075.0, 1118.0], second.Values.Select(row => (double)row[^1]!));
+            });
+        Assert.InRange(grouped.Report.ScannedPoints, 100, 500);
+
+        var filtered = executor.ExecuteWithReport(engine, "testdb",
+            "SELECT value FROM \"INDEX\" WHERE keep > 0 ORDER BY time DESC LIMIT 2 OFFSET 1");
+        Assert.Null(filtered.Response.Results[0].Error);
+        Assert.Equal([86.0, 129.0], Assert.Single(filtered.Response.Results[0].Series!).Values.Select(row => (double)row[^1]!));
+    }
+
     [Fact]
     public async Task RawDescLimit_GlobalRead_ReturnsNewestAcrossSeriesAndSegments()
     {

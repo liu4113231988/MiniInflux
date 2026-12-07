@@ -1332,177 +1332,111 @@ public sealed class QueryExecutor
         HashSet<string>? requestedFields, HashSet<string>? seriesFilter, int maxResponseRows, CancellationToken cancellationToken,
         QueryExecutionReport report, string resultMeasurement)
     {
-        if (!q.Desc
-            || q.Subquery != null
-            || q.GroupByNs.HasValue
-            || q.Select.Any(s => !string.IsNullOrEmpty(s.Func))
-            || q.Select.Any(s => s.IsDistinct)
-            || !string.IsNullOrWhiteSpace(q.IntoTarget)
-            || string.IsNullOrWhiteSpace(q.Measurement)
-            || (seriesFilter == null && (q.TagFilters.Count != 0 || q.HasOrFilters))
-            || q.FieldFilters.Count != 0)
-            return null;
-
-        var fields = ResolveRawFields(e, sourceDb, q, requestedFields);
-        if (fields.Count == 0)
-            return null;
-
-        if (seriesFilter?.Count == 0)
+        if (!q.Desc || q.Subquery != null || q.GroupByNs.HasValue ||
+            q.Select.Any(s => !string.IsNullOrEmpty(s.Func) || s.IsDistinct) ||
+            !string.IsNullOrWhiteSpace(q.IntoTarget) || string.IsNullOrWhiteSpace(q.Measurement) ||
+            HasUnresolvedTagPredicates(q, seriesFilter))
             return null;
 
         var rowLimit = EffectiveRowLimit(maxResponseRows, q.Limit);
-        var offset = Math.Max(0, q.Offset ?? 0);
-        var readLimit = rowLimit.HasValue ? checked(offset + rowLimit.Value) : int.MaxValue;
-        var tagKeys = ResolveRawTags(e, sourceDb, q.Measurement);
+        var fields = ResolveRawFields(e, sourceDb, q, requestedFields);
+        if (!rowLimit.HasValue || fields.Count == 0 || seriesFilter?.Count == 0) return null;
+
+        var grouped = q.GroupByTags.Count > 0 || q.GroupByAllTags;
+        var tagKeys = grouped ? [] : ResolveRawTags(e, sourceDb, q.Measurement);
         var columns = new List<string> { "time" };
         columns.AddRange(tagKeys);
-        columns.AddRange(fields);
-        var rows = new List<(long Timestamp, List<object?> Row, string TagsCanonical)>();
-        long resultBytes = EstimateRawSeriesShellBytes(resultMeasurement, columns);
-        long inputBytes = 0;
-        var scanned = 0;
-        var segmentColumnsRead = 0;
-        var pointsMaterialized = 0;
-        var usedFallbackForSeries = false;
-        var fieldSet = new HashSet<string>(fields, StringComparer.Ordinal);
-        var groupedByTags = q.GroupByTags.Count > 0 || q.GroupByAllTags;
-        var globalReadUsed = false;
-        var fallbackSeriesCount = 0;
+        columns.AddRange(MapRawColumnNames(q, fields));
+        var offset = Math.Max(0, q.Offset ?? 0);
+        var filteredPageSize = _maxQueryMemoryBytes > 0
+            ? (int)Math.Clamp(_maxQueryMemoryBytes / 2048, 1, 512)
+            : 512;
+        long resultBytes = 0;
+        long peakInputBytes = 0;
 
-        // Single-pass global descending read across all series. This walks segments newest-first
-        // and stops once the limit is satisfied, avoiding the per-series scan and the full-scan
-        // fallback that dominated high-cardinality "ORDER BY time DESC ... LIMIT n" queries.
-        // Group-by-tag queries still need per-series reads (LIMIT applies per group), so they
-        // keep the per-series path below.
-        if (!groupedByTags)
+        QuerySeries ReadGroup(HashSet<string>? scope, Dictionary<string, string>? tags)
         {
-            var globalRead = e.TryReadGlobalDescending(sourceDb, sourceRp, q.Measurement, q.MinTimeNs, q.MaxTimeNs,
-                requestedFields, seriesFilter, readLimit, cancellationToken);
-            if (globalRead != null)
+            var series = new QuerySeries { Name = resultMeasurement, Tags = tags, Columns = columns };
+            var skipped = offset;
+            var hasFieldFilters = q.FieldFilters.Count != 0;
+            (long Ts, string Tags)? before = null;
+            resultBytes += EstimateRawSeriesShellBytes(resultMeasurement, columns);
+            while (series.Values.Count < rowLimit.Value)
             {
-                globalReadUsed = true;
-                foreach (var point in globalRead.Points)
+                var remaining = (long)rowLimit.Value - series.Values.Count + skipped;
+                // Field predicates must see the winning value of each field after overlapping
+                // blocks and buffered points are merged. Bound the number of unfiltered rows
+                // held at once and resume after the last distinct time/tag key.
+                var pageSize = hasFieldFilters
+                    ? filteredPageSize
+                    : (int)Math.Min(remaining, skipped > 4096 ? filteredPageSize : int.MaxValue);
+                var page = e.ReadRecentPage(sourceDb, sourceRp, q.Measurement, q.MinTimeNs, q.MaxTimeNs,
+                    requestedFields, scope, pageSize, before, cancellationToken);
+                report.ScannedPoints += page.Points.Count;
+                report.SegmentColumnsRead += page.SegmentColumnsRead;
+                report.LimitPushdownStopReason = page.LimitPushdownStopReason;
+                peakInputBytes = Math.Max(peakInputBytes, page.PeakEstimatedMemoryBytes);
+                EnsureQueryMemoryLimit(resultBytes + page.PeakEstimatedMemoryBytes);
+
+                foreach (var point in page.Points)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    inputBytes += EstimatePointBytes(point);
-                    scanned++;
-                    var row = new List<object?>(columns.Count) { point.TimestampNs };
-                    foreach (var tag in tagKeys)
-                        row.Add(point.Tags.TryGetValue(tag, out var value) ? value : null);
-                    foreach (var field in fields)
-                        row.Add(point.Fields.TryGetValue(field, out var fv) ? fv.ToObject() : null);
-                    rows.Add((point.TimestampNs, row, point.TagsCanonical ?? ToCanonicalTagKey(point.Tags)));
+                    if (hasFieldFilters && !MatchesFieldFilters(point, q.FieldFilters)) continue;
+                    if (skipped > 0) { skipped--; continue; }
+                    var row = BuildRawRow(point, tagKeys, fields);
+                    resultBytes += 16 + row.Sum(EstimateObjectBytes);
+                    EnsureQueryMemoryLimit(resultBytes + page.PeakEstimatedMemoryBytes);
+                    series.Values.Add(row);
+                    if (series.Values.Count >= rowLimit.Value) break;
                 }
-                segmentColumnsRead += globalRead.SegmentColumnsRead;
-                report.LimitPushdownStopReason = globalRead.LimitPushdownStopReason;
-                usedFallbackForSeries = globalRead.PointsMaterialized > 0;
+
+                if (page.Points.Count < pageSize) break;
+                var last = page.Points[^1];
+                before = (last.TimestampNs, last.TagsCanonical!);
             }
+            return series;
         }
 
-        if (!globalReadUsed)
+        List<QuerySeries> result;
+        if (grouped)
         {
             var series = seriesFilter ?? e.ListSeries(sourceDb, q.Measurement).ToHashSet(StringComparer.Ordinal);
-            if (series.Count == 0)
-                return null;
-            fallbackSeriesCount = series.Count;
-            // Per-series path: used for GROUP BY tags, or when the global read was unavailable.
-            if (!groupedByTags)
-                usedFallbackForSeries = true;
-            foreach (var tagsCanonical in series)
+            var groups = series.GroupBy(tags => BuildGroupByTagKey(ParseTagsCanonical(tags), q.GroupByTags, q.GroupByAllTags),
+                StringComparer.Ordinal);
+            result = [];
+            var seriesOffset = Math.Max(0, q.SeriesOffset ?? 0);
+            var seriesLimit = q.SeriesLimit ?? int.MaxValue;
+            // SLIMIT applies to nonempty groups in series order, so stop before reading groups
+            // that cannot contribute to the response.
+            var orderedGroups = groups.Select(group => (Group: group, Tags: BuildGroupByTags(group.Key, q.GroupByTags, q.GroupByAllTags)))
+                .OrderBy(group => FormatTagSet(group.Tags), StringComparer.Ordinal);
+            foreach (var (group, tags) in orderedGroups)
             {
-                var read = e.TryReadFlushedFieldsDescending(sourceDb, sourceRp, q.Measurement, tagsCanonical, fields, q.MinTimeNs, q.MaxTimeNs, readLimit, cancellationToken);
-                var tags = ParseTagsCanonical(tagsCanonical);
-                if (read == null)
+                if (result.Count >= seriesLimit) break;
+                var bytesBefore = resultBytes;
+                var rows = ReadGroup(group.ToHashSet(StringComparer.Ordinal), tags);
+                if (rows.Values.Count == 0 || seriesOffset > 0)
                 {
-                    // Fast path unavailable for this series (buffer points exist or field alignment mismatch).
-                    // Fall back to full point read for this series only instead of aborting the entire fast path.
-                    usedFallbackForSeries = true;
-                    var singleSeriesFilter = new HashSet<string>(StringComparer.Ordinal) { tagsCanonical };
-                    foreach (var point in e.EnumeratePoints(sourceDb, sourceRp, q.Measurement, q.MinTimeNs, q.MaxTimeNs, fieldSet, singleSeriesFilter, null, cancellationToken))
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        scanned++;
-                        pointsMaterialized++;
-                        inputBytes += EstimatePointBytes(point);
-                        var row = new List<object?>(columns.Count) { point.TimestampNs };
-                        foreach (var tag in tagKeys)
-                            row.Add(tags.TryGetValue(tag, out var value) ? value : null);
-                        foreach (var field in fields)
-                            row.Add(point.Fields.TryGetValue(field, out var fv) ? fv.ToObject() : null);
-                        rows.Add((point.TimestampNs, row, tagsCanonical));
-                    }
+                    if (rows.Values.Count != 0) seriesOffset--;
+                    resultBytes = bytesBefore;
                     continue;
                 }
-
-                scanned += read.Timestamps.Count;
-                inputBytes += EstimateFieldRowsBytes(read.Timestamps, read.Rows);
-                segmentColumnsRead += read.SegmentColumnsRead;
-                for (var i = 0; i < read.Timestamps.Count; i++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var row = new List<object?>(columns.Count) { read.Timestamps[i] };
-                    foreach (var tag in tagKeys)
-                        row.Add(tags.TryGetValue(tag, out var value) ? value : null);
-                    foreach (var value in read.Rows[i])
-                        row.Add(value.HasValue ? value.Value.ToObject() : null);
-                    rows.Add((read.Timestamps[i], row, tagsCanonical));
-                }
+                result.Add(rows);
             }
         }
-
-        var orderedRows = groupedByTags
-            ? rows.GroupBy(row => BuildGroupByTagKey(ParseTagsCanonical(row.TagsCanonical), q.GroupByTags, q.GroupByAllTags), StringComparer.Ordinal)
-                .SelectMany(group => group.OrderByDescending(row => row.Timestamp).Skip(offset).Take(rowLimit ?? int.MaxValue))
-                .ToList()
-            : rows.OrderByDescending(row => row.Timestamp).Skip(offset).Take(rowLimit ?? int.MaxValue).ToList();
-        foreach (var row in orderedRows)
-            resultBytes += 16 + row.Row.Sum(EstimateObjectBytes);
+        else
+        {
+            var series = ReadGroup(seriesFilter, null);
+            series.TagColumns = new HashSet<string>(tagKeys, StringComparer.Ordinal);
+            result = [series];
+        }
 
         report.UsedStreamingRawSelect = true;
-        report.ScannedPoints += scanned;
-        report.RowsReturned = orderedRows.Count;
-        report.SegmentColumnsRead += segmentColumnsRead;
-        report.PointsMaterialized = pointsMaterialized;
-        if (!globalReadUsed)
-            report.LimitPushdownStopReason = usedFallbackForSeries ? "mixed-fallback" : (fallbackSeriesCount == 1 ? "segment-limit" : "series-limit");
-        report.EstimatedInputBytes = inputBytes;
+        report.EstimatedInputBytes = peakInputBytes;
         report.EstimatedResultBytes = resultBytes;
-        report.PeakEstimatedMemoryBytes = Math.Max(report.PeakEstimatedMemoryBytes, inputBytes + resultBytes);
-        EnsureQueryMemoryLimit(report.PeakEstimatedMemoryBytes);
-
-        // When GROUP BY tags is specified, return one series per tag value combination
-        if (groupedByTags)
-        {
-            var grouped = orderedRows.GroupBy(r => BuildGroupByTagKey(ParseTagsCanonical(r.TagsCanonical), q.GroupByTags, q.GroupByAllTags), StringComparer.Ordinal);
-            var groupedColumns = new List<string> { "time" };
-            groupedColumns.AddRange(fields);
-            var result = new List<QuerySeries>();
-            foreach (var group in grouped)
-            {
-                var groupTagDict = BuildGroupByTags(group.Key, q.GroupByTags, q.GroupByAllTags);
-                result.Add(new QuerySeries
-                {
-                    Name = resultMeasurement,
-                    Tags = groupTagDict,
-                    Columns = groupedColumns,
-                    Values = group.Select(r => r.Row.Skip(1 + tagKeys.Count).ToList()).ToList()
-                });
-            }
-            return ApplySeriesWindow(result, q.SeriesOffset, q.SeriesLimit);
-        }
-
-        return
-        [
-            new()
-            {
-                Name = resultMeasurement,
-                Columns = columns,
-                Values = orderedRows.Select(r => r.Row).ToList(),
-                TagColumns = new HashSet<string>(tagKeys, StringComparer.Ordinal)
-            }
-        ];
+        report.PeakEstimatedMemoryBytes = Math.Max(report.PeakEstimatedMemoryBytes, peakInputBytes + resultBytes);
+        return result;
     }
-
     static TsdbEngine.DescendingSeriesReadResult? TryReadRawDescending(TsdbEngine e, string sourceDb, string sourceRp, ParsedQuery q,
         HashSet<string>? requestedFields, HashSet<string>? seriesFilter, int maxResponseRows, CancellationToken cancellationToken)
     {
@@ -4823,11 +4757,7 @@ public sealed class QueryExecutor
     }
 
     static string FormatSeriesKey(string? measurement, string tagsCanonical)
-    {
-        tagsCanonical = SeriesKey.DisplayTags(tagsCanonical);
-        if (measurement == null) return tagsCanonical;
-        return string.IsNullOrWhiteSpace(tagsCanonical) ? measurement : $"{measurement},{tagsCanonical}";
-    }
+        => measurement == null ? SeriesKey.DisplayTags(tagsCanonical) : new SeriesKey(measurement, tagsCanonical).DisplayKey();
 
     static List<List<object?>> OrderRowsByTime(List<List<object?>> rows, bool desc)
         // ponytail: parse each row's time once (decorate-sort-undecorate) instead of re-parsing the

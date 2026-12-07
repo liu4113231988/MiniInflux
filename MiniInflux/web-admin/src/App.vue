@@ -27,6 +27,7 @@ const notice = ref('')
 const overview = ref(null)
 const databases = ref([])
 const catalog = ref(null)
+const catalogDraft = ref({ measurement: '', tagKey: '', tagValue: '' })
 const catalogPageSize = 100
 let catalogRequest
 const queries = ref([])
@@ -206,26 +207,45 @@ function toggleCatalog(db, kind) {
     closeCatalog()
     return
   }
-  return loadCatalogPage(db, kind, 1)
+  catalogDraft.value = { measurement: '', tagKey: '', tagValue: '' }
+  return loadCatalogPage(db, kind, 1, catalogDraft.value)
 }
 
-async function loadCatalogPage(db, kind, page) {
+function showMeasurementSeries(db, measurement) {
+  catalogDraft.value = { measurement, tagKey: '', tagValue: '' }
+  return loadCatalogPage(db, 'series', 1, catalogDraft.value)
+}
+
+async function loadCatalogPage(db, kind, page, filters = catalog.value?.filters) {
   catalogRequest?.abort()
   const request = new AbortController()
   catalogRequest = request
-  catalog.value = { db, kind, page, rows: [], hasNext: false, loading: true, error: '' }
+  const applied = { ...filters }
+  catalog.value = { db, kind, page, filters: applied, rows: [], hasNext: false, loading: true, error: '' }
   try {
-    const statement = kind === 'measurements' ? 'SHOW MEASUREMENTS' : 'SHOW SERIES'
-    const response = await execAdminQuery(
-      `${statement} LIMIT ${catalogPageSize + 1} OFFSET ${(page - 1) * catalogPageSize}`,
-      db, request.signal
-    )
-    if (catalogRequest !== request) return
-    const result = response.results[0]
-    if (result.error) throw new Error(result.error)
-    const rows = (result.series?.[0]?.values ?? []).map(([name]) => name)
-    catalog.value.rows = rows.slice(0, catalogPageSize)
-    catalog.value.hasNext = rows.length > catalogPageSize
+    const offset = (page - 1) * catalogPageSize
+    if (kind === 'series') {
+      const params = new URLSearchParams({ db, limit: catalogPageSize, offset })
+      if (applied.measurement) params.set('measurement', applied.measurement)
+      if (applied.tagKey) {
+        params.set('tagKey', applied.tagKey)
+        params.set('tagValue', applied.tagValue)
+      }
+      const { keys, hasNext } = await api(`/admin/api/series?${params}`, { signal: request.signal })
+      if (catalogRequest !== request) return
+      catalog.value.rows = keys
+      catalog.value.hasNext = hasNext
+    } else {
+      const response = await execAdminQuery(
+        `SHOW MEASUREMENTS LIMIT ${catalogPageSize + 1} OFFSET ${offset}`, db, request.signal
+      )
+      if (catalogRequest !== request) return
+      const result = response.results[0]
+      if (result.error) throw new Error(result.error)
+      const rows = (result.series?.[0]?.values ?? []).map(([name]) => name)
+      catalog.value.rows = rows.slice(0, catalogPageSize)
+      catalog.value.hasNext = rows.length > catalogPageSize
+    }
   } catch (ex) {
     if (catalogRequest === request) catalog.value.error = ex.message
   } finally {
@@ -747,6 +767,13 @@ onMounted(async () => {
                     @click="loadCatalogPage(db.name, catalog.kind, catalog.page + 1)">下一页</button>
                 </div>
               </div>
+              <form v-if="catalog.kind === 'series'" class="catalog-filter"
+                @submit.prevent="loadCatalogPage(db.name, 'series', 1, catalogDraft)">
+                <input v-model="catalogDraft.measurement" aria-label="Measurement 名称" placeholder="Measurement 名称" />
+                <input v-model="catalogDraft.tagKey" aria-label="标签名" placeholder="标签名" />
+                <input v-model="catalogDraft.tagValue" aria-label="标签值" placeholder="标签值" />
+                <button type="submit" :disabled="catalog.loading || (catalogDraft.tagValue !== '' && !catalogDraft.tagKey)">筛选</button>
+              </form>
               <div v-if="catalog.loading" class="subtle" role="status">正在加载明细…</div>
               <div v-else-if="catalog.error" class="row catalog-error">
                 <span role="alert">{{ catalog.error }}</span>
@@ -755,8 +782,16 @@ onMounted(async () => {
               <div v-else-if="!catalog.rows.length" class="subtle" role="status">本页没有记录。</div>
               <div v-else class="catalog-list">
                 <table class="table catalog-table">
-                  <thead><tr><th scope="col">{{ catalog.kind === 'measurements' ? 'Measurement 名称' : 'Series key' }}</th></tr></thead>
-                  <tbody><tr v-for="name in catalog.rows" :key="name"><td><code>{{ name }}</code></td></tr></tbody>
+                  <thead><tr>
+                    <th scope="col">{{ catalog.kind === 'measurements' ? 'Measurement 名称' : 'Series key' }}</th>
+                    <th v-if="catalog.kind === 'measurements'" scope="col">操作</th>
+                  </tr></thead>
+                  <tbody><tr v-for="name in catalog.rows" :key="name">
+                    <td><code>{{ name }}</code></td>
+                    <td v-if="catalog.kind === 'measurements'">
+                      <button type="button" @click="showMeasurementSeries(db.name, name)">查看 Series</button>
+                    </td>
+                  </tr></tbody>
                 </table>
               </div>
             </template>
@@ -953,9 +988,12 @@ pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: ui-
 .catalog .pagination button, .catalog-error button { min-height: 32px; padding: 4px 10px; }
 .catalog-error { align-items: center; color: #991b1b; }
 .catalog-list { max-height: 24rem; overflow: auto; }
+.catalog-filter { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 8px; margin-bottom: 10px; }
 .catalog-table { margin-top: 0; }
 .catalog-table th { position: sticky; top: 0; background: #f8fafc; }
 .catalog-table td { white-space: normal; overflow-wrap: anywhere; }
+.catalog-table td:nth-child(2) { width: 1%; white-space: nowrap; }
+@media (max-width: 640px) { .catalog-filter { grid-template-columns: 1fr; } }
 .table-wrap { width: 100%; overflow-x: auto; }
 .table { width: 100%; border-collapse: collapse; margin-top: 14px; }
 .table th, .table td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #e5e7eb; vertical-align: top; white-space: nowrap; }

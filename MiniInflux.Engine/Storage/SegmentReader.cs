@@ -270,13 +270,65 @@ public static class SegmentReader
         HashSet<string>? allowedTagsCanonical)
     {
         var indexed = ReadIndexedColumns(path, requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical);
-        return indexed ?? EnumerateSegmentColumns(path, requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical).ToList();
+        return indexed ?? EnumerateSegmentColumns(path, requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical)
+            .Select(block => block.Column).ToList();
     }
 
-    internal static IEnumerable<SegmentColumn> EnumerateSegmentColumns(
+    internal sealed record DescendingIndex(long[] Offsets, int[] NewestFirst);
+
+    internal static DescendingIndex? BuildDescendingIndex(string path, IReadOnlyList<SegmentColumnMeta> metadata,
+        CancellationToken cancellationToken)
+    {
+        if (metadata.Count > OffsetEntryBudget / (sizeof(long) + sizeof(int))) return null;
+        var offsets = new long[metadata.Count];
+        var order = new int[metadata.Count];
+        var count = 0;
+        foreach (var block in ScanOfflineBlocks(path))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (count >= offsets.Length || block.Meta != metadata[count])
+                throw new InvalidDataException("segment metadata does not match column headers");
+            offsets[count] = block.PayloadOffset;
+            order[count] = count;
+            count++;
+        }
+        if (count != offsets.Length) throw new InvalidDataException("segment metadata count does not match column count");
+        Array.Sort(order, (a, b) =>
+        {
+            var cmp = metadata[b].MaxTime.CompareTo(metadata[a].MaxTime);
+            if (cmp != 0) return cmp;
+            cmp = string.CompareOrdinal(metadata[a].TagsCanonical, metadata[b].TagsCanonical);
+            return cmp != 0 ? cmp : a.CompareTo(b);
+        });
+        return new DescendingIndex(offsets, order);
+    }
+
+    internal static IEnumerable<(SegmentColumn Column, int Ordinal)> EnumerateNewestColumns(
+        string path, IReadOnlyList<SegmentColumnMeta> metadata, DescendingIndex index,
+        HashSet<string>? fields, string measurement, long? min, long? max, HashSet<string>? tags,
+        Func<string, long, long, bool> canReadColumn, Func<long> cutoff, Action<long> checkMemory,
+        CancellationToken cancellationToken)
+    {
+        using var stream = OpenSegmentForSequentialRead(path, out _, out var fileLength);
+        using var reader = new BinaryReader(stream, Encoding.UTF8);
+        foreach (var ordinal in index.NewestFirst)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var m = metadata[ordinal];
+            if (m.MaxTime < cutoff()) break;
+            if (!ShouldReadColumn(fields, measurement, min, max, tags, m.Measurement, m.TagsCanonical, m.Field,
+                m.MinTime, m.MaxTime) || !canReadColumn(m.TagsCanonical, m.MinTime, m.MaxTime)) continue;
+            stream.Position = index.Offsets[ordinal];
+            yield return (ReadColumnBody(reader, stream, 4, path, fileLength, ordinal, m.Measurement,
+                m.TagsCanonical, m.Field, m.Kind, m.MinTime, m.MaxTime, m.PointCount, checkMemory), ordinal);
+        }
+    }
+
+    internal static IEnumerable<(SegmentColumn Column, int Ordinal)> EnumerateSegmentColumns(
         string path, HashSet<string>? requestedFields, string? measurement,
         long? minTimeNs, long? maxTimeNs, HashSet<string>? allowedTagsCanonical,
-        Func<string, long, long, bool>? canReadColumn = null, CancellationToken cancellationToken = default)
+        Func<string, long, long, bool>? canReadColumn = null, CancellationToken cancellationToken = default,
+        Action<long>? checkMemory = null)
     {
         using var ms = OpenSegmentForSequentialRead(path, out var dataLength, out var fileLength);
         using var br = new BinaryReader(ms, Encoding.UTF8);
@@ -293,7 +345,7 @@ public static class SegmentReader
             var m = ReadString(br); var tags = ReadString(br); var f = ReadString(br);
             var k = (FieldKind)br.ReadByte();
             var min = br.ReadInt64(); var max = br.ReadInt64();
-            br.ReadInt32(); // point count (unused)
+            var points = br.ReadInt32();
 
             // Projection and predicate pushdown: skip reading compressed data for irrelevant columns.
             if (!ShouldReadColumn(requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical, m, tags, f, min, max) ||
@@ -303,7 +355,8 @@ public static class SegmentReader
                 continue;
             }
 
-            yield return ReadColumnBody(br, ms, version, path, fileLength, i, m, tags, f, k, min, max);
+            yield return (ReadColumnBody(br, ms, version, path, fileLength, i, m, tags, f, k, min, max,
+                points, checkMemory), i);
         }
     }
 
@@ -420,17 +473,23 @@ public static class SegmentReader
     /// <summary>Shared decode of one selected column's payload (codecs, blocks, cache, stats).</summary>
     private static SegmentColumn ReadColumnBody(
         BinaryReader br, Stream ms, byte version, string path, long fileLength, int ordinal,
-        string m, string tags, string f, FieldKind k, long min, long max)
+        string m, string tags, string f, FieldKind k, long min, long max, int pointCount = 0,
+        Action<long>? checkMemory = null)
     {
         var codecs = ReadCodecInfo(version, br);
         var (cachedTimestamps, cachedValues) = GetCachedColumn(path, fileLength, ordinal);
 
         var tl = br.ReadInt32();
+        var valueSize = System.Runtime.CompilerServices.Unsafe.SizeOf<FieldValue>();
+        var decodedBytes = checkMemory == null ? 0 : 256 + pointCount * (8L + valueSize);
+        checkMemory?.Invoke(decodedBytes + (cachedTimestamps == null ? tl : 0));
         byte[]? tb = null;
         if (cachedTimestamps != null) SkipBytes(ms, tl);
         else tb = br.ReadBytes(tl);
 
         var vl = br.ReadInt32();
+        var encodedBytes = (cachedTimestamps == null ? (long)tl : 0) + (cachedValues == null ? vl : 0);
+        checkMemory?.Invoke(decodedBytes + encodedBytes);
         byte[]? vb = null;
         if (cachedValues != null) SkipBytes(ms, vl);
         else vb = br.ReadBytes(vl);
@@ -442,6 +501,14 @@ public static class SegmentReader
             ?? CompressionCodec.DecodeTimestamps(codecs.TimestampCodec, codecs.TimestampCompression, tb!);
         var values = cachedValues
             ?? CompressionCodec.DecodeValues(k, codecs.ValueCodec, codecs.ValueCompression, vb!);
+        if (checkMemory != null)
+        {
+            decodedBytes = 256 + timestamps.Capacity * 8L + values.Capacity * (long)valueSize;
+            if (k == FieldKind.String)
+                decodedBytes += values.Select(value => value.String).Distinct<string?>(ReferenceEqualityComparer.Instance)
+                    .Sum(value => 24L + (value?.Length ?? 0) * 2L);
+            checkMemory(decodedBytes + encodedBytes);
+        }
         if (tb != null || vb != null)
             CacheColumn(path, fileLength, ordinal, timestamps, values);
 

@@ -21,6 +21,7 @@ using MiniInflux.Net10.Storage;
 [JsonSerializable(typeof(AdminOverviewResponse))]
 [JsonSerializable(typeof(AdminDatabaseSummary))]
 [JsonSerializable(typeof(List<AdminDatabaseSummary>))]
+[JsonSerializable(typeof(AdminSeriesPage))]
 [JsonSerializable(typeof(AdminRetentionPolicySummary))]
 [JsonSerializable(typeof(List<AdminRetentionPolicySummary>))]
 [JsonSerializable(typeof(AdminContinuousQuerySummary))]
