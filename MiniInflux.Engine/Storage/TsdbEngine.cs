@@ -41,6 +41,10 @@ public class TsdbEngine : IDisposable
     }
 
     private sealed record IndexedSegmentMetadata(List<SegmentColumnMeta> Metas, bool UsedFooter);
+    private sealed record CachedSegmentMetadata(List<SegmentColumnMeta> Metas, bool UsedFooter)
+    {
+        public volatile bool Indexed;
+    }
 
     private readonly string _root;
     private readonly WalManager _wal;
@@ -71,7 +75,7 @@ public class TsdbEngine : IDisposable
     // (not just after, as the QueryExecutor layer does) so a huge LIMIT-less query cannot blow up the
     // process heap before the executor's post-hoc memory check ever runs.
     private readonly long _maxQueryMemoryBytes;
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Length, DateTime LastWriteUtc, List<SegmentColumnMeta> Metas, bool UsedFooter)> _segmentMetadataCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, CachedSegmentMetadata> _segmentMetadataCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(string DbRp, string Measurement, string Tags), System.Collections.Concurrent.ConcurrentDictionary<string, IndexedSegmentMetadata>> _segmentMetadataBySeries = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _segmentMetadataIndexReady = new(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, List<BufferedPoint>> _buf = new(StringComparer.Ordinal);
@@ -120,6 +124,8 @@ public class TsdbEngine : IDisposable
     private Timer? _rpExpiryTimer;
     private Timer? _compactionTimer;
     private Timer? _flushTimer;
+    private readonly (int Retention, int Compaction, int Flush) _maintenanceIntervals;
+    private int _maintenanceStarted;
 
     public TsdbEngine(string rootPath, int flushThreshold = 50000,
         long maxWalFileBytes = 16 * 1024 * 1024, bool walFsync = true, int walFsyncIntervalMs = 1000,
@@ -135,7 +141,8 @@ public class TsdbEngine : IDisposable
         long minFreeDiskBytes = 0,
         int lastValueCacheMaxEntries = 0,
         ILogger? logger = null,
-        bool walSyncOnWrite = false)
+        bool walSyncOnWrite = false,
+        bool deferMaintenance = false)
     {
         _root = rootPath; _threshold = flushThreshold; _maxSeriesPerDb = maxSeriesPerDb; _maxBufferPoints = maxBufferPoints; _maxBufferBytes = maxBufferBytes;
         _lastValueCache = new LastValueCache(lastValueCacheMaxEntries);
@@ -171,6 +178,14 @@ public class TsdbEngine : IDisposable
             inFlightFlushMinTs: GetInFlightFlushMinTs,
             beginPublish: () => _segmentPublication.Publish(),
             segmentsPublished: InvalidateSegmentMetadataIndex);
+        _maintenanceIntervals = (rpCheckIntervalMs, compactionIntervalMs, flushIntervalMs);
+        if (!deferMaintenance) StartMaintenance();
+    }
+
+    public void StartMaintenance()
+    {
+        if (Interlocked.Exchange(ref _maintenanceStarted, 1) != 0) return;
+        var (rpCheckIntervalMs, compactionIntervalMs, flushIntervalMs) = _maintenanceIntervals;
         if (rpCheckIntervalMs > 0) _rpExpiryTimer = new Timer(_ => CleanupExpiredShards(), null, rpCheckIntervalMs, rpCheckIntervalMs);
         if (compactionIntervalMs > 0) _compactionTimer = new Timer(_ => RunCompaction(), null, compactionIntervalMs, compactionIntervalMs);
         if (flushIntervalMs > 0) _flushTimer = new Timer(_ => PeriodicFlush(), null, flushIntervalMs, flushIntervalMs);
@@ -179,16 +194,18 @@ public class TsdbEngine : IDisposable
     public RecoveryResult Recover()
     {
         var result = new RecoveryResult();
+        var timer = System.Diagnostics.Stopwatch.StartNew();
 
         // Phase 1: Replay WAL records into buffer with schema validation.
         // Records are grouped per (db, rp) first so each group acquires the global + per-key locks
         // once instead of once per point — a large WAL previously made startup O(points x locks).
         // Append order within a group is preserved, which is all the buffer's seq/dedup logic needs.
         var walGroups = new Dictionary<(string Db, string Rp), List<WalReplayPoint>>();
+        var walDatabases = new HashSet<string>(StringComparer.Ordinal);
         foreach (var replayPoint in _wal.ReplayWithPositions())
         {
             result.WalRecordsReplayed++;
-            CreateDatabase(replayPoint.Db);
+            if (walDatabases.Add(replayPoint.Db)) CreateDatabase(replayPoint.Db);
             var groupKey = (replayPoint.Db, replayPoint.Rp);
             if (!walGroups.TryGetValue(groupKey, out var group)) walGroups[groupKey] = group = [];
             group.Add(replayPoint);
@@ -239,67 +256,70 @@ public class TsdbEngine : IDisposable
                     .ToList());
         }
 
-        // Phase 2: Rebuild in-memory state from existing segment files
+        result.WalReplayMilliseconds = timer.Elapsed.TotalMilliseconds;
+        timer.Restart();
+
+        // Build the complete index before serving traffic, but add each distinct series/field only
+        // once per database; weeks of history typically repeat the same identities in every block.
         foreach (var db in _manifest.ListDatabases())
         {
-            var allShards = _manifest.GetAllShards(db);
-            foreach (var (shardRp, shard) in allShards)
+            var recoveredSeries = new HashSet<SeriesKey>();
+            var recoveredFields = new Dictionary<string, Dictionary<string, FieldKind>>(StringComparer.Ordinal);
+            var strings = new SegmentReader.FooterStrings();
+            var incompleteRps = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (shardRp, shard) in _manifest.GetAllShards(db))
             {
                 var shardDir = _shards.ShardDir(db, shardRp, shard.Id);
                 if (!Directory.Exists(shardDir)) continue;
+                var registered = new HashSet<string>(shard.SegmentFiles, StringComparer.Ordinal);
 
-                foreach (var segFile in Directory.GetFiles(shardDir, "*.seg"))
+                foreach (var segFile in Directory.EnumerateFiles(shardDir, "*.seg"))
                 {
                     result.SegmentsScanned++;
                     try
                     {
-                        var metas = ReadSegmentMetadataCached(segFile, db, shardRp).Metas;
-                        var pointsForIndex = new List<(string Measurement, string TagsCanonical, Dictionary<string, string> Tags)>();
-                        var recoveredFields = new Dictionary<string, HashSet<(string Field, FieldKind Kind)>>(StringComparer.Ordinal);
-                        foreach (var m in metas)
+                        var read = SegmentReader.ReadMetadataWithInfo(segFile, strings);
+                        if (read.UsedFooter) result.FooterSegments++;
+                        Interlocked.Increment(ref _metadataCacheMisses);
+                        PublishSegmentMetadata(db, shardRp, segFile, read.Metadata, read.UsedFooter);
+                        foreach (var m in read.Metadata)
                         {
-                            // Rebuild series keys
-                            lock (_seriesKeysGate)
-                            {
-                                if (!_seriesKeys.TryGetValue(db, out var keys)) { keys = []; _seriesKeys[db] = keys; }
-                                keys.Add(new SeriesKey(m.Measurement, m.TagsCanonical));
-                            }
-
-                            // Collect for index update
-                            var tags = ParseTags(m.TagsCanonical);
-                            pointsForIndex.Add((m.Measurement, m.TagsCanonical, tags));
-
-                            // Rebuild schema from authoritative segment metadata so a lost schema.json
-                            // does not lose field type information after restart.
-                            if (!recoveredFields.TryGetValue(m.Measurement, out var fieldSet))
-                            {
-                                fieldSet = [];
-                                recoveredFields[m.Measurement] = fieldSet;
-                            }
-                            fieldSet.Add((m.Field, m.Kind));
+                            recoveredSeries.Add(new SeriesKey(m.Measurement, m.TagsCanonical));
+                            if (!recoveredFields.TryGetValue(m.Measurement, out var fields))
+                                recoveredFields[m.Measurement] = fields = new(StringComparer.Ordinal);
+                            fields.TryAdd(m.Field, m.Kind);
                         }
-                        foreach (var (measurement, fields) in recoveredFields)
-                            _schema.RecoverFromSegments(db, measurement, fields);
-                        _manifest.AddSegmentToShard(db, shardRp, shard.Id, segFile);
-                        _manifest.UpdateIndexes(db, pointsForIndex);
+
+                        // The disk scan still finds a segment published just before a crash; avoid
+                        // searching the manifest's shard list for each already registered segment.
+                        if (!registered.Contains(Path.GetFileName(segFile)))
+                            _manifest.AddSegmentToShard(db, shardRp, shard.Id, segFile);
                     }
                     catch (Exception ex) when (ex is InvalidDataException or IOException)
                     {
-                        // Structural failures (bad magic/CRC/metadata, truncated file) are
-                        // quarantined by SegmentReader and counted as corrupted. Transient
-                        // IOExceptions are not quarantined: the file may be readable on the
-                        // next attempt, so don't count them as corrupted segments.
                         if (SegmentReader.IsQuarantined(segFile))
                             result.SegmentsCorrupted++;
+                        else
+                            incompleteRps.Add(shardRp); // retry transient errors when queried
                     }
                 }
             }
 
+            lock (_seriesKeysGate)
+            {
+                if (!_seriesKeys.TryGetValue(db, out var keys)) _seriesKeys[db] = recoveredSeries;
+                else keys.UnionWith(recoveredSeries);
+            }
+            _manifest.UpdateIndexes(db, recoveredSeries.Select(s => (s.Measurement, s.TagsCanonical, ParseTags(s.TagsCanonical))));
+            foreach (var (measurement, fields) in recoveredFields)
+                _schema.RecoverFromSegments(db, measurement, fields.Select(f => (f.Key, f.Value)));
             foreach (var rp in _manifest.ListRetentionPolicies(db))
-                _segmentMetadataIndexReady[K(db, rp.Name)] = 0;
+                if (!incompleteRps.Contains(rp.Name))
+                    _segmentMetadataIndexReady[K(db, rp.Name)] = 0;
         }
 
         _schema.SaveIfDirty();
+        result.SegmentRecoveryMilliseconds = timer.Elapsed.TotalMilliseconds;
         return result;
     }
 
@@ -2701,15 +2721,17 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         if (_segmentMetadataCache.TryGetValue(path, out var cached))
         {
             Interlocked.Increment(ref _metadataCacheHits);
-            if (db != null && rp != null) IndexSegmentMetadata(db, rp, path, cached.Metas, cached.UsedFooter);
+            if (db != null && rp != null && !cached.Indexed)
+            {
+                IndexSegmentMetadata(db, rp, path, cached.Metas, cached.UsedFooter);
+                cached.Indexed = true;
+            }
             return (cached.Metas, cached.UsedFooter);
         }
 
         Interlocked.Increment(ref _metadataCacheMisses);
         var read = SegmentReader.ReadMetadataWithInfo(path);
-        var info = new FileInfo(path);
-        _segmentMetadataCache[path] = (info.Length, info.LastWriteTimeUtc, read.Metadata, read.UsedFooter);
-        if (db != null && rp != null) IndexSegmentMetadata(db, rp, path, read.Metadata, read.UsedFooter);
+        PublishSegmentMetadata(db, rp, path, read.Metadata, read.UsedFooter);
         return (read.Metadata, read.UsedFooter);
     }
 
@@ -2746,10 +2768,21 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
 
     private void IndexSegmentMetadata(string db, string rp, string path, List<SegmentColumnMeta> metas, bool usedFooter)
     {
-        foreach (var group in metas.GroupBy(meta => (meta.Measurement, meta.TagsCanonical)))
+        var groups = new Dictionary<SeriesKey, List<SegmentColumnMeta>>();
+        foreach (var meta in metas)
         {
-            var segments = _segmentMetadataBySeries.GetOrAdd((K(db, rp), group.Key.Measurement, group.Key.TagsCanonical), _ => new(StringComparer.OrdinalIgnoreCase));
-            segments[path] = new IndexedSegmentMetadata(group.ToList(), usedFooter);
+            var key = new SeriesKey(meta.Measurement, meta.TagsCanonical);
+            if (!groups.TryGetValue(key, out var group)) groups[key] = group = [];
+            group.Add(meta);
+        }
+        var dbRp = K(db, rp);
+        foreach (var (key, group) in groups)
+        {
+            // One index per series. Allocating a processor-count-sized lock/bucket array per
+            // series is expensive on large servers, even when a series has just one segment.
+            var segments = _segmentMetadataBySeries.GetOrAdd((dbRp, key.Measurement, key.TagsCanonical),
+                static _ => new(concurrencyLevel: 1, capacity: 1, comparer: StringComparer.OrdinalIgnoreCase));
+            segments[path] = new IndexedSegmentMetadata(group, usedFooter);
         }
     }
 
@@ -2795,9 +2828,18 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
     /// </summary>
     internal void RegisterSegmentMetadata(string db, string rp, string path, List<SegmentColumnMeta> metas, bool usedFooter = true)
     {
-        var info = new FileInfo(path);
-        _segmentMetadataCache[path] = (info.Length, info.LastWriteTimeUtc, metas, usedFooter);
-        IndexSegmentMetadata(db, rp, path, metas, usedFooter);
+        PublishSegmentMetadata(db, rp, path, metas, usedFooter);
+    }
+
+    private void PublishSegmentMetadata(string? db, string? rp, string path, List<SegmentColumnMeta> metas, bool usedFooter)
+    {
+        var cached = new CachedSegmentMetadata(metas, usedFooter);
+        if (db != null && rp != null)
+        {
+            IndexSegmentMetadata(db, rp, path, metas, usedFooter);
+            cached.Indexed = true;
+        }
+        _segmentMetadataCache[path] = cached;
     }
 
     /// <pre>
@@ -3861,6 +3903,9 @@ public sealed class RecoveryResult
 {
     public int WalRecordsReplayed { get; set; }
     public int SegmentsScanned { get; set; }
+    public int FooterSegments { get; set; }
+    public double WalReplayMilliseconds { get; set; }
+    public double SegmentRecoveryMilliseconds { get; set; }
     public int SegmentsCorrupted { get; set; }
     public int SchemaConflictsSkipped { get; set; }
 }

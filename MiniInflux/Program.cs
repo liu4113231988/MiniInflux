@@ -130,7 +130,8 @@ var engine = new TsdbEngine(
     minFreeDiskBytes: options.Storage.MinFreeDiskBytes,
     lastValueCacheMaxEntries: options.Storage.LastValueCacheMaxEntries,
     logger: runtimeLogger,
-    walSyncOnWrite: options.Wal.SyncOnWrite);
+    walSyncOnWrite: options.Wal.SyncOnWrite,
+    deferMaintenance: true);
 
 builder.Services.AddSingleton(engine);
 var writeQueue = new WriteQueue(engine, options.Write.QueueCapacity, options.Write.BatchSize,
@@ -157,7 +158,12 @@ var staticAssets = Assembly.GetExecutingAssembly()
     .Where(name => name.StartsWith("wwwroot/", StringComparison.Ordinal))
     .ToDictionary(name => name.Replace('\\', '/'), StringComparer.Ordinal);
 
-engine.Recover();
+var recovery = engine.Recover();
+runtimeLogger.LogInformation(
+    "Storage recovered: WAL {WalRecords} records in {WalMs:F1} ms; segments {Segments} ({FooterSegments} footer, {CorruptSegments} corrupt) in {SegmentMs:F1} ms",
+    recovery.WalRecordsReplayed, recovery.WalReplayMilliseconds, recovery.SegmentsScanned, recovery.FooterSegments,
+    recovery.SegmentsCorrupted, recovery.SegmentRecoveryMilliseconds);
+engine.StartMaintenance();
 if (!options.Auth.Enabled)
     runtimeLogger.LogWarning("authentication is disabled; all HTTP endpoints are publicly accessible");
 if (!options.Tls.Enabled)

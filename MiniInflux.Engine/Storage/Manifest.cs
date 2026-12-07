@@ -789,6 +789,53 @@ public sealed class Manifest
     }
 
     /// <summary>
+    /// Verifies a persisted catalog before repack clones the source. Do not create directories,
+    /// initialize an empty catalog, or quarantine a damaged primary in the source tree.
+    /// </summary>
+    internal static void ValidateExistingCatalogReadOnly(string dataPath)
+    {
+        var meta = Path.Combine(dataPath, "meta");
+        var primary = Path.Combine(meta, "manifest.json");
+        var backup = primary + ".bak";
+
+        static void RejectLink(string path)
+        {
+            if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
+                throw new ArgumentException($"junctions and symbolic links are not supported: {path}");
+        }
+
+        static string? ReadError(string path)
+        {
+            try
+            {
+                RejectLink(path);
+                _ = ReadManifest(path);
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
+            {
+                return ex is FileNotFoundException or DirectoryNotFoundException ? "not found" : ex.Message;
+            }
+        }
+
+        try { RejectLink(meta); }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            throw new InvalidDataException(
+                $"MiniInflux metadata directory not found: '{meta}'. Set --data to the server's actual data directory (the parent of meta and db).", ex);
+        }
+
+        var primaryError = ReadError(primary);
+        if (primaryError == null) return;
+
+        var backupError = ReadError(backup);
+        if (backupError == null) return;
+
+        throw new InvalidDataException(
+            $"no readable MiniInflux manifest for --data '{dataPath}'. '{primary}': {primaryError}; '{backup}': {backupError}. Verify the server's data directory and file permissions.");
+    }
+
+    /// <summary>
     /// Rebuilds manifest.json from the segment files on disk. Used by <c>miniinfluxctl repair</c>
     /// when both manifest.json and its backup are unusable, so the engine cannot even construct.
     /// Retention durations, shard durations and continuous queries are not derivable from segments
@@ -995,8 +1042,8 @@ public sealed class Manifest
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         var data = JsonSerializer.Deserialize(stream, ManifestJsonContext.Default.ManifestData);
-        if (data == null)
-            throw new InvalidDataException("manifest is empty");
+        if (data == null || data.Databases == null)
+            throw new InvalidDataException("manifest is empty or missing its database catalog");
 
         var databaseNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (databaseName, database) in data.Databases)
@@ -1006,6 +1053,8 @@ public sealed class Manifest
             if (!databaseNames.Add(databaseName))
                 throw new InvalidDataException($"manifest contains database names that alias on case-insensitive file systems: {databaseName}");
 
+            if (database?.RetentionPolicies == null)
+                throw new InvalidDataException($"manifest is missing retention policy metadata for database: {databaseName}");
             var retentionPolicyNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var retentionPolicyName in database.RetentionPolicies.Keys)
             {

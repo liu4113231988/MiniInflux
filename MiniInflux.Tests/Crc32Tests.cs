@@ -53,6 +53,21 @@ public class Crc32Tests
         Assert.Equal(ReferenceCrc32C(data), Crc32.Compute(data));
     }
 
+    [Fact]
+    public void IncrementalCrc32_ArbitraryChunkBoundariesMatchPortableReference()
+    {
+        var bytes = new byte[131_107];
+        new Random(42).NextBytes(bytes);
+        var crc = IncrementalCrc32.Create();
+        for (int i = 0; i < bytes.Length;)
+        {
+            var count = Math.Min(i % 127 + 1, bytes.Length - i);
+            crc.Append(bytes.AsSpan(i, count));
+            i += count;
+        }
+        Assert.Equal(ReferenceCrc32C(bytes), crc.GetResult());
+    }
+
     private static uint ReferenceCrc32C(byte[] data)
     {
         var table = new uint[256];

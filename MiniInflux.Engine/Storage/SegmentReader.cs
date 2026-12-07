@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Text;
 using MiniInflux.Net10.Model;
 
@@ -514,11 +516,13 @@ public static class SegmentReader
         return ReadMetadataWithInfo(path).Metadata;
     }
 
-    public static SegmentMetadataReadResult ReadMetadataWithInfo(string path)
+    public static SegmentMetadataReadResult ReadMetadataWithInfo(string path) => ReadMetadataWithInfo(path, null);
+
+    internal static SegmentMetadataReadResult ReadMetadataWithInfo(string path, FooterStrings? strings)
     {
         try
         {
-            if (TryReadFooterMetadata(path, out var metadata))
+            if (TryReadFooterMetadata(path, strings, out var metadata))
                 return new SegmentMetadataReadResult(metadata, true);
             return ReadMetadataByFullScan(path);
         }
@@ -536,14 +540,8 @@ public static class SegmentReader
 
     private static SegmentMetadataReadResult ReadMetadataByFullScan(string path)
     {
-        var allBytes = ReadAllBytesShared(path);
-        if (allBytes.Length < 8) throw new InvalidDataException("segment file too small");
-        var dataLength = allBytes.Length - 4;
-        if (BitConverter.ToUInt32(allBytes, dataLength) != Crc32.Compute(allBytes.AsSpan(0, dataLength)))
-            throw new InvalidDataException("segment CRC mismatch");
-
+        using var ms = OpenSegmentChecked(path, out var dataLength, out _);
         var result = new List<SegmentColumnMeta>();
-        using var ms = new MemoryStream(allBytes, 0, dataLength, writable: false);
         using var br = new BinaryReader(ms, Encoding.UTF8);
         if (br.ReadUInt32() != Magic) throw new InvalidDataException("invalid segment magic");
 
@@ -555,8 +553,12 @@ public static class SegmentReader
             var k = (FieldKind)br.ReadByte();
             var min = br.ReadInt64(); var max = br.ReadInt64(); var pc = br.ReadInt32();
             var codecs = ReadCodecInfo(version, br);
-            var tl = br.ReadInt32(); ms.Position += tl;
-            var vl = br.ReadInt32(); ms.Position += vl;
+            var tl = br.ReadInt32();
+            if (tl < 0 || tl > dataLength - ms.Position) throw new InvalidDataException("invalid timestamp payload length");
+            ms.Position += tl;
+            var vl = br.ReadInt32();
+            if (vl < 0 || vl > dataLength - ms.Position) throw new InvalidDataException("invalid value payload length");
+            ms.Position += vl;
             BlockStats? stats = null;
             if (version >= 2) { stats = new BlockStats(br.ReadDouble(), br.ReadDouble(), br.ReadDouble(), br.ReadInt32()); }
             result.Add(new SegmentColumnMeta(m, tags, f, k, min, max, pc, stats,
@@ -565,42 +567,112 @@ public static class SegmentReader
         return new SegmentMetadataReadResult(result, false);
     }
 
-    private static bool TryReadFooterMetadata(string path, out List<SegmentColumnMeta> metadata)
+    private static bool TryReadFooterMetadata(string path, FooterStrings? strings, out List<SegmentColumnMeta> metadata)
     {
         metadata = [];
-        var length = new FileInfo(path).Length;
-        if (length < 4 + MetadataFooterSize + 4)
-            return false;
-
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        fs.Position = length - 4 - MetadataFooterSize;
+        var end = fs.Length - 4 - MetadataFooterSize;
+        if (end < 9) return false;
+        fs.Position = end;
         Span<byte> footer = stackalloc byte[MetadataFooterSize];
-        if (fs.Read(footer) != MetadataFooterSize)
-            return false;
-        var metadataOffset = BitConverter.ToInt64(footer[..8]);
-        var metadataLength = BitConverter.ToInt32(footer.Slice(8, 4));
-        var footerMagic = BitConverter.ToUInt32(footer.Slice(12, 4));
-        if (footerMagic != MetadataFooterMagic || metadataOffset <= 0 || metadataLength <= 8)
-            return false;
-        if (metadataOffset + metadataLength > length - 4 - MetadataFooterSize)
-            return false;
+        fs.ReadExactly(footer);
+        if (BinaryPrimitives.ReadUInt32LittleEndian(footer[12..]) != MetadataFooterMagic) return false;
 
-        var block = new byte[metadataLength];
-        fs.Position = metadataOffset;
-        if (fs.Read(block, 0, block.Length) != block.Length)
-            return false;
+        var offset = BinaryPrimitives.ReadInt64LittleEndian(footer);
+        var length = BinaryPrimitives.ReadInt32LittleEndian(footer[8..]);
+        if (offset < 9 || length < 8 || offset > end || length != end - offset)
+            throw new InvalidDataException("invalid segment metadata footer bounds");
 
-        using var ms = new MemoryStream(block);
-        using var br = new BinaryReader(ms, Encoding.UTF8);
-        if (br.ReadUInt32() != MetadataMagic)
-            return false;
+        // Bound pooled memory; large footers are not retained by the shared pool after parsing.
+        var pooled = length <= 4 * 1024 * 1024;
+        var bytes = pooled ? ArrayPool<byte>.Shared.Rent(length) : GC.AllocateUninitializedArray<byte>(length);
+        try
+        {
+            var data = bytes.AsSpan(0, length);
+            fs.Position = offset;
+            fs.ReadExactly(data);
+            var reader = new FooterReader(data);
+            if (reader.UInt32() != MetadataMagic) throw new InvalidDataException("invalid segment metadata magic");
+            int count = reader.Int32();
+            if (count < 0 || count > (length - 8) / 65)
+                throw new InvalidDataException("invalid segment metadata column count");
+            var result = new List<SegmentColumnMeta>(count);
+            for (int i = 0; i < count; i++)
+                result.Add(reader.ReadEntry(strings));
+            if (!reader.AtEnd) throw new InvalidDataException("unexpected bytes in segment metadata footer");
+            metadata = result;
+            return true;
+        }
+        finally
+        {
+            if (pooled) ArrayPool<byte>.Shared.Return(bytes);
+        }
+    }
 
-        var count = br.ReadInt32();
-        var result = new List<SegmentColumnMeta>(count);
-        for (var i = 0; i < count; i++)
-            result.Add(ReadMetadataEntry(br));
-        metadata = result;
-        return true;
+    // Startup-scoped: canonicalize repeated metadata strings before allocating managed copies.
+    internal sealed class FooterStrings
+    {
+        private readonly Dictionary<string, string> _strings = new(StringComparer.Ordinal);
+
+        public string Decode(ReadOnlySpan<byte> bytes)
+        {
+            if (bytes.Length == 0) return string.Empty;
+            if (bytes.Length > 256) return Encoding.UTF8.GetString(bytes);
+            Span<char> chars = stackalloc char[256];
+            var text = chars[..Encoding.UTF8.GetChars(bytes, chars)];
+            var lookup = _strings.GetAlternateLookup<ReadOnlySpan<char>>();
+            if (lookup.TryGetValue(text, out var value)) return value;
+            value = new string(text);
+            if (_strings.Count < 65_536) _strings.Add(value, value);
+            return value;
+        }
+    }
+
+    private ref struct FooterReader(ReadOnlySpan<byte> remaining)
+    {
+        private ReadOnlySpan<byte> _remaining = remaining;
+
+        public readonly bool AtEnd => _remaining.IsEmpty;
+        private ReadOnlySpan<byte> Take(int bytes)
+        {
+            if (bytes < 0 || bytes > _remaining.Length) throw new InvalidDataException("truncated segment metadata");
+            var part = _remaining[..bytes];
+            _remaining = _remaining[bytes..];
+            return part;
+        }
+
+        public uint UInt32() => BinaryPrimitives.ReadUInt32LittleEndian(Take(4));
+        public int Int32() => BinaryPrimitives.ReadInt32LittleEndian(Take(4));
+        private long Int64() => BinaryPrimitives.ReadInt64LittleEndian(Take(8));
+        private double Double() => BitConverter.Int64BitsToDouble(Int64());
+        private byte Byte() => Take(1)[0];
+
+        private string String(FooterStrings? strings)
+        {
+            int length = Int32();
+            if (length < 0 || length > MaxSegmentStringBytes) throw new InvalidDataException("invalid segment metadata string length");
+            var bytes = Take(length);
+            return strings == null ? Encoding.UTF8.GetString(bytes) : strings.Decode(bytes);
+        }
+
+        public SegmentColumnMeta ReadEntry(FooterStrings? strings)
+        {
+            var measurement = String(strings);
+            var tags = String(strings);
+            var field = String(strings);
+            var kind = (FieldKind)Byte();
+            var min = Int64();
+            var max = Int64();
+            var points = Int32();
+            var timestampCodec = (TimestampCodecKind)Byte();
+            var timestampCompression = (BlockCompressionKind)Byte();
+            var valueCodec = (ValueCodecKind)Byte();
+            var valueCompression = (BlockCompressionKind)Byte();
+            var stats = new BlockStats(Double(), Double(), Double(), Int32());
+            if (points < 0 || min > max) throw new InvalidDataException("invalid segment metadata point count or time range");
+            return new SegmentColumnMeta(measurement, tags, field, kind, min, max, points, stats,
+                timestampCodec, valueCodec, timestampCompression, valueCompression);
+        }
     }
 
     private static byte[] ReadAllBytesShared(string path)
@@ -761,12 +833,17 @@ public static class SegmentReader
 
     private static (byte Version, int Count) ReadVersionAndCount(BinaryReader br, Stream ms)
     {
-        var nextBytes = br.ReadBytes(5);
-        if (nextBytes[0] is >= 2 and <= 4)
-            return (nextBytes[0], BitConverter.ToInt32(nextBytes, 1));
-        // v1: no version byte, first 4 bytes are columnCount, 5th byte belongs to first column
-        ms.Position -= 1;
-        return (1, BitConverter.ToInt32(nextBytes, 0));
+        Span<byte> next = stackalloc byte[4];
+        ms.ReadExactly(next);
+        if (next[0] is >= 2 and <= 4)
+        {
+            Span<byte> countBytes = stackalloc byte[4];
+            next[1..].CopyTo(countBytes);
+            countBytes[3] = br.ReadByte();
+            return (next[0], BinaryPrimitives.ReadInt32LittleEndian(countBytes));
+        }
+        // v1: no version byte; the first 4 bytes are the column count.
+        return (1, BinaryPrimitives.ReadInt32LittleEndian(next));
     }
 
     private static bool ShouldReadColumn(

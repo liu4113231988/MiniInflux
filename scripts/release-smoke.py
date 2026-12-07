@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Run the packaged native executables, not the framework-dependent test build."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import tempfile
@@ -20,7 +22,8 @@ args = p.parse_args()
 server = args.server.resolve()
 cli = args.cli.resolve()
 with tempfile.TemporaryDirectory() as temp:
-    root = Path(temp)
+    # Windows TEMP can use an 8.3 alias; assert against the resolved directory.
+    root = Path(temp).resolve(strict=True)
     with socket.socket() as bind:
         bind.bind(("127.0.0.1", 0))
         port = bind.getsockname()[1]
@@ -33,13 +36,14 @@ with tempfile.TemporaryDirectory() as temp:
         "Storage__MinFreeDiskBytes": "0",
         "Wal__SyncOnWrite": "true",
     }
-    log = root / "server.log"
-    try:
-        with log.open("wb") as out, subprocess.Popen(
-            [str(server)], cwd=root, env=env, stdout=out, stderr=subprocess.STDOUT
+    @contextmanager
+    def start_server(data_path, log_path):
+        settings = {**env, "MINI_INFLUX_DATA": str(data_path)}
+        with log_path.open("wb") as out, subprocess.Popen(
+            [str(server)], cwd=root, env=settings, stdout=out, stderr=subprocess.STDOUT
         ) as process:
             try:
-                for attempt in range(60):
+                for _ in range(60):
                     if process.poll() is not None:
                         raise RuntimeError(f"server exited with {process.returncode}")
                     try:
@@ -50,18 +54,7 @@ with tempfile.TemporaryDirectory() as temp:
                         time.sleep(.25)
                 else:
                     raise RuntimeError("server did not become healthy")
-                with urlopen(url + "/ping", timeout=10) as response:
-                    assert response.status == 204
-                    assert response.headers["X-Influxdb-Version"] == args.version + ".0", response.headers
-                subprocess.run([str(server), "--healthcheck"], cwd=root, env=env, check=True, timeout=15)
-                request = Request(url + "/write?db=smoke&precision=ns",
-                                  data=b"pump,host=a value=9007199254740993i 1764762000000000123")
-                with urlopen(request, timeout=10) as response:
-                    assert response.status == 204
-                params = urlencode(dict(db="smoke", epoch="ns", q="SELECT value FROM pump GROUP BY *"))
-                with urlopen(url + "/query?" + params, timeout=10) as response:
-                    result = json.load(response)["results"][0]
-                    assert result["series"][0]["values"] == [[1764762000000000123, 9007199254740993]], result
+                yield
             finally:
                 if process.poll() is None:
                     process.terminate()
@@ -70,12 +63,62 @@ with tempfile.TemporaryDirectory() as temp:
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+
+    params = urlencode(dict(db="smoke", epoch="ns", q="SELECT value FROM pump GROUP BY *"))
+    log = root / "server.log"
+    restart_log = root / "restart.log"
+    try:
+        with start_server(root / "data", log):
+            with urlopen(url + "/ping", timeout=10) as response:
+                assert response.status == 204
+                assert response.headers["X-Influxdb-Version"] == args.version + ".0", response.headers
+            subprocess.run([str(server), "--healthcheck"], cwd=root, env=env, check=True, timeout=15)
+            request = Request(url + "/write?db=smoke&precision=ns",
+                              data=b"pump,host=a value=9007199254740993i 1764762000000000123")
+            with urlopen(request, timeout=10) as response:
+                assert response.status == 204
+            with urlopen(url + "/query?" + params, timeout=10) as response:
+                result = json.load(response)["results"][0]
+                assert result["series"][0]["values"] == [[1764762000000000123, 9007199254740993]], result
         help_result = subprocess.run([str(cli), "--help"], capture_output=True, text=True, check=True, timeout=15)
         assert "influxdb-portable" in help_result.stdout, help_result
         subprocess.run([str(cli), "validate", "data-dir", "--data", str(root / "data")],
                        cwd=root, check=True, timeout=15)
+        repack_help = subprocess.run([str(cli), "repack", "--help"], cwd=root,
+                                     capture_output=True, text=True, check=True, timeout=15)
+        assert "--output" in repack_help.stdout and "--reencode" in repack_help.stdout, repack_help
+        missing = root / "missing-parent" / "data"
+        wrong_path = subprocess.run([str(cli), "repack", "--data", str(missing),
+                                     "--output", str(root / "repacked")],
+                                    cwd=root, capture_output=True, text=True, timeout=15)
+        assert wrong_path.returncode == 2, wrong_path
+        assert os.path.normcase(f"--data directory not found: '{missing}'") in os.path.normcase(wrong_path.stderr), wrong_path
+        assert not missing.parent.exists()
+
+        manifest = root / "data" / "meta" / "manifest.json"
+        backup_bytes = manifest.with_suffix(".json.bak").read_bytes()
+        manifest.unlink()
+        repack = subprocess.run([str(cli), "repack", "--data", str(root / "data"),
+                                 "--output", str(root / "repacked"), "--db", "smoke",
+                                 "--target-mib", "256", "--reencode", "--format", "json"],
+                                cwd=root, capture_output=True, text=True, check=True, timeout=30)
+        assert json.loads(repack.stdout)["Reencode"] is True, repack
+        assert not manifest.exists()
+        assert manifest.with_suffix(".json.bak").read_bytes() == backup_bytes
+        assert (root / "repacked" / "meta" / "manifest.json").is_file()
+        subprocess.run([str(cli), "validate", "data-dir", "--data", str(root / "repacked")],
+                       cwd=root, check=True, timeout=15)
+
+        with start_server(root / "repacked", restart_log):
+            with urlopen(url + "/query?" + params, timeout=10) as response:
+                result = json.load(response)["results"][0]
+                assert result["series"][0]["values"] == [[1764762000000000123, 9007199254740993]], result
+        recovered = restart_log.read_text(encoding="utf-8", errors="replace")
+        assert re.search(r"Storage recovered: WAL 0 records .* segments 1 \(1 footer, 0 corrupt\)", recovered), recovered
+
     except Exception:
-        if log.exists():
-            print(log.read_text(encoding="utf-8", errors="replace"))
+        for log_file in (log, restart_log):
+            if log_file.exists():
+                print(log_file.read_text(encoding="utf-8", errors="replace"))
         raise
 print(f"Packaged server and CLI {args.version} passed smoke tests")

@@ -20,6 +20,9 @@ public static class ManagementCli
             return 2;
         }
 
+        if (command != "repack" && HasFlag(commandArgs, "--reencode"))
+            return WriteError(error, "--reencode is only supported by repack");
+
         return command switch
         {
             "benchmark" => RunBenchmark(commandArgs, options, output, error),
@@ -39,7 +42,7 @@ public static class ManagementCli
     private static readonly HashSet<string> KnownOptions = new(StringComparer.OrdinalIgnoreCase)
     {
         "--data", "--format", "--path", "--points", "--concurrency", "--dry-run",
-        "--db", "--measurement", "--help", "-h", "--influx-inspect", "--output", "--rp", "--target-mib",
+        "--db", "--measurement", "--help", "-h", "--influx-inspect", "--output", "--rp", "--target-mib", "--reencode",
         // Global storage/WAL overrides parsed by CommandLineOptions.
         "--flush-threshold", "--wal-fsync", "--wal-fsync-interval-ms", "--wal-sync-on-write", "--wal-max-file-bytes",
         "--storage-max-series-per-database", "--storage-max-fields-per-measurement",
@@ -48,7 +51,7 @@ public static class ManagementCli
 
     private static readonly HashSet<string> FlagOptions = new(StringComparer.OrdinalIgnoreCase)
     {
-        "--dry-run", "--help", "-h"
+        "--dry-run", "--help", "-h", "--reencode"
     };
 
     /// <summary>
@@ -784,9 +787,10 @@ public static class ManagementCli
 
     private static int RunRepack(string[] args, MiniInfluxOptions options, TextWriter output, TextWriter error)
     {
-        const string usage = "Usage: miniinfluxctl repack --data EXISTING_DIR --output NEW_DIR [--db NAME [--rp NAME]] [--target-mib 1..512] [--format text|json]";
+        const string usage = "Usage: miniinfluxctl repack --data EXISTING_DIR --output NEW_DIR [--db NAME [--rp NAME]] [--target-mib 1..512] [--reencode] [--format text|json]";
         if (HasFlag(args, "--help") || HasFlag(args, "-h")) { output.WriteLine(usage); return 0; }
         var format = ParseBenchmarkFormat(args);
+        var reencode = HasFlag(args, "--reencode");
         if (!TryGetOption(args, "--data", out var sourceArg) || !TryGetOption(args, "--output", out var destArg)
             || HasFlag(args, "--dry-run") || format is not ("text" or "json"))
         {
@@ -818,12 +822,20 @@ public static class ManagementCli
                     if (Path.Exists(part) && File.GetAttributes(part).HasFlag(FileAttributes.ReparsePoint))
                         throw new ArgumentException($"junctions and symbolic links are not supported: {part}");
 
+            try
+            {
+                if (!File.GetAttributes(source).HasFlag(FileAttributes.Directory))
+                    throw new ArgumentException($"--data is a file, not a MiniInflux data directory: '{source}'");
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                throw new ArgumentException($"--data directory not found: '{source}'. Use the server's actual data directory (the parent of meta and db).", ex);
+            }
             using var sourceLock = DataDirectoryLock.Acquire(source);
             // Reject a pending restore on either side; never consume recovery state here.
             if (new[] { source, target }.Any(p => Path.Exists(p + ".restore-pending") || Path.Exists(p + ".restore-previous")))
                 throw new ArgumentException("complete or resolve the pending restore before repacking");
-            if (!Directory.Exists(source) || !File.Exists(Path.Combine(source, "meta", "manifest.json")) || !Manifest.CanLoad(source))
-                throw new ArgumentException("--data must be an existing MiniInflux data directory with a readable manifest");
+            Manifest.ValidateExistingCatalogReadOnly(source);
             if (Path.Exists(target)) throw new ArgumentException("--output must not already exist");
             using var targetLock = DataDirectoryLock.Acquire(target);
             if (Path.Exists(target)) throw new ArgumentException("--output must not already exist");
@@ -843,7 +855,7 @@ public static class ManagementCli
                     if (recovery.SegmentsCorrupted > 0 || recovery.SchemaConflictsSkipped > 0)
                         throw new InvalidDataException("source has corrupt segments or WAL field conflicts; use validate data-dir first");
                     engine.FlushAll();
-                    result = OfflineShardRepacker.Run(engine, db, rp, mib);
+                    result = OfflineShardRepacker.Run(engine, db, rp, mib, reencode: reencode);
                     if (!engine.Health.WriteAvailable || engine.Health.FailureCount != 0)
                         throw new IOException("MiniInflux storage reported a failure while repacking");
                     // Synchronize manifest backup with final inputs after all shard swaps.
@@ -859,7 +871,7 @@ public static class ManagementCli
                 {
                     DataPath = source, OutputPath = target, ShardsRepacked = result.Shards,
                     FilesBefore = result.FilesBefore, FilesAfter = result.FilesAfter,
-                    BytesBefore = result.BytesBefore, BytesAfter = result.BytesAfter,
+                    BytesBefore = result.BytesBefore, BytesAfter = result.BytesAfter, Reencode = reencode,
                     CopyMilliseconds = copyMilliseconds, TotalMilliseconds = clock.ElapsedMilliseconds
                 };
                 output.WriteLine(JsonSerializer.Serialize(report, CliJsonContext.Default.CliRepackResult));
@@ -874,6 +886,7 @@ public static class ManagementCli
                 output.WriteLine($"files_after={result.FilesAfter}");
                 output.WriteLine($"bytes_before={result.BytesBefore}");
                 output.WriteLine($"bytes_after={result.BytesAfter}");
+                output.WriteLine($"reencode={reencode.ToString().ToLowerInvariant()}");
                 output.WriteLine($"copy_ms={copyMilliseconds}");
                 output.WriteLine($"total_ms={clock.ElapsedMilliseconds}");
             }
@@ -1227,7 +1240,7 @@ public static class ManagementCli
         output.WriteLine("  miniinfluxctl repair [--data PATH] [--dry-run] [--format text|json]");
         output.WriteLine("    Replay WAL and scan segments. --dry-run clones data to a temp dir first.");
         output.WriteLine();
-        output.WriteLine("  miniinfluxctl repack --data EXISTING_DIR --output NEW_DIR [--db NAME [--rp NAME]] [--target-mib 1..512] [--format text|json]");
+        output.WriteLine("  miniinfluxctl repack --data EXISTING_DIR --output NEW_DIR [--db NAME [--rp NAME]] [--target-mib 1..512] [--reencode] [--format text|json]");
         output.WriteLine("  miniinfluxctl compact [--data PATH] [--dry-run] [--format text|json]");
         output.WriteLine("    Flush buffer and merge segments across all shards. --dry-run clones data first.");
         output.WriteLine();

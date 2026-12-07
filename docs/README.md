@@ -642,6 +642,14 @@ dotnet test .\MiniInflux.Tests\MiniInflux.Tests.csproj -nologo --no-restore
 
 - 完整压测记录已拆分到 [benchmark.md](benchmark.md)。
 
+### 大数据目录启动
+
+服务在接收请求前先回放 WAL、读取 v4 文件尾部的列元数据并重建去重后的 series、标签和字段索引，
+不扫描 v4 历史测点正文。归并、保留策略清理和定时刷新在恢复后启动。启动日志
+`Storage recovered: WAL …; segments …` 分别报告 WAL 回放和 segment 恢复用时、文件数与可直接读取的 footer 数。
+旧格式缺少 footer 时仍会完整验证文件并以有界内存读取。查询首次访问某个 segment 时继续验证正文 CRC32C，
+支持的 x64/ARM64 CPU 会使用硬件加速；文件格式、数据和校验值保持兼容，不需要重新导入。
+
 ### 离线归并已导入的 MiniInflux 数据
 
 先停止对源目录写入的 MiniInflux 服务。对已经完成导入的完整数据目录运行：
@@ -651,6 +659,10 @@ dotnet test .\MiniInflux.Tests\MiniInflux.Tests.csproj -nologo --no-restore
 .\miniinfluxctl.exe validate data-dir --data "D:\MiniInflux\data-repacked"
 ```
 
+`--data` 填服务启动日志 `MiniInflux started with data dir …` 中的绝对路径，而不是程序安装目录、
+单个数据库目录或 InfluxDB 备份目录。该路径下应有 `meta/manifest.json`；若主清单丢失或损坏，
+可使用同目录的可读 `manifest.json.bak`，仅在输出副本中恢复主清单，不修改源目录。
+
 不需要 InfluxDB、原备份或 `influx_inspect`。不原地覆盖；`--output` 必须是尚不存在的独立路径。
 `--db` 和 `--rp` 仅限制归并范围，未选中的数据库、保留策略仍完整复制到输出。
 输出所在卷要有足够空间容纳整库副本和正在归并的最大分片输出。命令会报告归并前后的文件数和字节数。
@@ -659,3 +671,9 @@ dotnet test .\MiniInflux.Tests\MiniInflux.Tests.csproj -nologo --no-restore
 普通导入也会在正式目录交付前按 shard 完成最终打包。目标值以实际编码后的 MiB 计算，
 默认 512，可选 1–512；目标不是最小文件大小，末尾或小分片可更小，单个不可拆的编码块也可超出目标。
 现有 v4 段格式不变，时间不重叠的编码块直接搬运，重叠块才解码合并。后台在线归并阈值不变。
+
+如果目标是减少实际字节数，而不仅是文件数，`repack` 可加 `--reencode`。它会尝试把相同 series/field
+中连续的短数值或布尔编码块合并（最多 2,048 点），比较实际编码体和索引的大小，只有缩小才采用。
+普通 `repack` 和在线读写行为不变；此模式不跨 shard、不合并字符串块和大跨度间隔，不改源目录或 v4 格式。
+离线转换更耗 CPU，不保证不同数据分布都能明显缩小；用 `bytes_before` / `bytes_after` 看选定范围的 segment 字节数，
+另用整个目录的文件大小求和对比 `wal`、`meta` 和未选中的内容。

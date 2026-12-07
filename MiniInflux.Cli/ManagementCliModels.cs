@@ -277,6 +277,7 @@ public sealed class CliRepackResult
     public long FilesAfter { get; set; }
     public long BytesBefore { get; set; }
     public long BytesAfter { get; set; }
+    public bool Reencode { get; set; }
     public long CopyMilliseconds { get; set; }
     public long TotalMilliseconds { get; set; }
 }

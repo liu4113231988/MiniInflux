@@ -1,3 +1,4 @@
+using Xunit.Abstractions;
 using System.Security.Cryptography;
 using System.Text.Json;
 using MiniInflux.Net10.Model;
@@ -5,7 +6,7 @@ using MiniInflux.Net10.Storage;
 
 namespace MiniInflux.Tests;
 
-public sealed class OfflineRepackTests : IDisposable
+public sealed class OfflineRepackTests(ITestOutputHelper log) : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "offline-repack-" + Guid.NewGuid().ToString("N"));
 
@@ -71,6 +72,64 @@ public sealed class OfflineRepackTests : IDisposable
     }
 
     [Fact]
+    public void RepackCli_ReencodeConsolidatesSmallBlocksWithoutChangingPoints()
+    {
+        var source = Path.Combine(_root, "source");
+        var fast = Path.Combine(_root, "fast");
+        var dense = Path.Combine(_root, "dense");
+        using (var engine = Open(source))
+        {
+            for (int batch = 0; batch < 64; batch++)
+            {
+                // Two distant windows must remain separate for selective reads.
+                long start = (batch < 32 ? 0 : 100_000) + batch * 16L;
+                engine.Write("plant", "autogen", Enumerable.Range(0, 16)
+                    .Select(i => PointAt(start + i, 9007199254740993L + (i % 7))).ToList());
+                engine.FlushAll();
+            }
+        }
+        var hashes = Hashes(source);
+
+        string Run(string input, string output, bool reencode)
+        {
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            string[] args = ["repack", "--data", input, "--output", output, "--db", "plant", "--format", "json"];
+            if (reencode) args = [.. args, "--reencode"];
+            Assert.Equal(0, ManagementCli.TryRun(args, new MiniInfluxOptions { DataPath = input }, stdout, stderr));
+            Assert.True(string.IsNullOrWhiteSpace(stderr.ToString()), stderr.ToString());
+            return stdout.ToString();
+        }
+
+        _ = Run(source, fast, false);
+        var output = Run(fast, dense, true); // Even an already packed one-file shard can shrink.
+        using var report = JsonDocument.Parse(output);
+        log.WriteLine(output);
+        Assert.True(report.RootElement.GetProperty("Reencode").GetBoolean());
+        Assert.Equal(1, report.RootElement.GetProperty("FilesBefore").GetInt64());
+        Assert.Equal(1, report.RootElement.GetProperty("FilesAfter").GetInt64());
+        Assert.True(report.RootElement.GetProperty("BytesAfter").GetInt64() <
+            report.RootElement.GetProperty("BytesBefore").GetInt64() * 0.7, output);
+        Assert.Equal(hashes.OrderBy(x => x.Key), Hashes(source).OrderBy(x => x.Key));
+
+        var columnFile = Assert.Single(Directory.GetFiles(dense, "*.seg", SearchOption.AllDirectories));
+        var meta = SegmentReader.ReadMetadata(columnFile);
+        Assert.Equal(2, meta.Count);
+        Assert.All(meta, m => Assert.Equal(512, m.PointCount));
+
+        static IEnumerable<(long, long)> Read(TsdbEngine e, long? lower = null, long? upper = null) =>
+            e.ReadAllPoints("plant", "autogen", "cpu", lower, upper)
+                .Select(p => (p.TimestampNs, p.Fields["v"].Integer));
+        using var before = Open(source);
+        using var after = Open(dense);
+        before.Recover();
+        after.Recover();
+        Assert.Equal(Read(before), Read(after));
+        Assert.Equal(Read(before, 495, 508), Read(after, 495, 508));
+        Assert.Equal(Read(before, 100_512, 100_520), Read(after, 100_512, 100_520));
+    }
+
+    [Fact]
     public void RepackCli_RejectsInUseOrCorruptSourceAndLeavesDestinationAbsent()
     {
         var source = Path.Combine(_root, "source");
@@ -97,6 +156,82 @@ public sealed class OfflineRepackTests : IDisposable
         Assert.Equal(2, ManagementCli.TryRun(args, options, stdout, stderr));
         Assert.False(Directory.Exists(target));
         Assert.Equal(hashes.OrderBy(x => x.Key), Hashes(source).OrderBy(x => x.Key));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RepackCli_RecoversBackupInOutputWithoutChangingSource(bool corruptPrimary)
+    {
+        var source = Path.Combine(_root, "source data");
+        var target = Path.Combine(_root, "target data");
+        using (var engine = Open(source))
+        {
+            engine.Write("plant", "autogen", [PointAt(100, 42)]);
+            engine.FlushAll();
+        }
+        var manifest = Path.Combine(source, "meta", "manifest.json");
+        Assert.True(File.Exists(manifest + ".bak"));
+        if (corruptPrimary)
+            File.WriteAllText(manifest, """{"Databases":null}""");
+        else
+            File.Delete(manifest);
+        var hashes = Hashes(source);
+
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var status = ManagementCli.TryRun(["repack", "--data", source, "--output", target, "--db", "plant"],
+            new MiniInfluxOptions(), stdout, stderr);
+        Assert.True(status == 0, stderr.ToString());
+        Assert.Equal(hashes.OrderBy(x => x.Key), Hashes(source).OrderBy(x => x.Key));
+        Assert.True(File.Exists(Path.Combine(target, "meta", "manifest.json")));
+
+        using var after = Open(target);
+        after.Recover();
+        Assert.Equal(42, Assert.Single(after.ReadAllPoints("plant", "autogen", "cpu", null, null)).Fields["v"].Integer);
+    }
+
+    [Fact]
+    public void RepackCli_MissingDataPathDoesNotCreateDirectories()
+    {
+        var source = Path.Combine(_root, "missing-parent", "data");
+        var target = Path.Combine(_root, "target");
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        Assert.Equal(2, ManagementCli.TryRun(["repack", "--data", source, "--output", target],
+            new MiniInfluxOptions(), stdout, stderr));
+        Assert.Contains("--data directory not found", stderr.ToString());
+        Assert.Contains(source, stderr.ToString());
+        Assert.False(Directory.Exists(_root));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RepackCli_BadCatalogReportsCheckedPathsAndDoesNotCreateOutput(bool createBadCatalog)
+    {
+        var source = Path.Combine(_root, "source");
+        var target = Path.Combine(_root, "target");
+        Directory.CreateDirectory(source);
+        var meta = Path.Combine(source, "meta");
+        var primary = Path.Combine(meta, "manifest.json");
+        if (createBadCatalog)
+        {
+            Directory.CreateDirectory(meta);
+            File.WriteAllText(primary, "{ truncated");
+            File.WriteAllText(primary + ".bak", "null");
+        }
+        var hashes = Hashes(source);
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        Assert.Equal(2, ManagementCli.TryRun(["repack", "--data", source, "--output", target],
+            new MiniInfluxOptions(), stdout, stderr));
+        Assert.Contains(createBadCatalog ? "no readable MiniInflux manifest" : "metadata directory not found", stderr.ToString());
+        Assert.Contains(createBadCatalog ? primary : meta, stderr.ToString());
+        if (createBadCatalog) Assert.Contains(primary + ".bak", stderr.ToString());
+        Assert.Equal(createBadCatalog, Directory.Exists(meta));
+        Assert.Equal(hashes.OrderBy(x => x.Key), Hashes(source).OrderBy(x => x.Key));
+        Assert.False(Directory.Exists(target));
     }
 
     [Fact]

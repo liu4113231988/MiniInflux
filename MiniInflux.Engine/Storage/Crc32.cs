@@ -1,11 +1,12 @@
 using System.Buffers.Binary;
+using X86 = System.Runtime.Intrinsics.X86.Sse42;
+using Arm = System.Runtime.Intrinsics.Arm.Crc32;
 
 namespace MiniInflux.Net10.Storage;
 
 /// <summary>
 /// CRC32C (Castagnoli) implementation using slicing-by-8 lookup tables.
-/// AOT-safe, no hardware intrinsics required; ~8x fewer table lookups than the
-/// single-byte loop, which matters when every segment write/verify walks the whole file.
+/// Uses hardware CRC32C when available, with a portable slicing-by-8 fallback.
 /// </summary>
 public static class Crc32
 {
@@ -60,6 +61,30 @@ public struct IncrementalCrc32
     public void Append(ReadOnlySpan<byte> data)
     {
         var crc = _crc;
+        if (X86.X64.IsSupported)
+        {
+            ulong state = crc;
+            while (data.Length >= 8)
+            {
+                state = X86.X64.Crc32(state, BinaryPrimitives.ReadUInt64LittleEndian(data));
+                data = data[8..];
+            }
+            crc = (uint)state;
+            foreach (byte b in data) crc = X86.Crc32(crc, b);
+            _crc = crc;
+            return;
+        }
+        if (Arm.Arm64.IsSupported)
+        {
+            while (data.Length >= 8)
+            {
+                crc = Arm.Arm64.ComputeCrc32C(crc, BinaryPrimitives.ReadUInt64LittleEndian(data));
+                data = data[8..];
+            }
+            foreach (byte b in data) crc = Arm.ComputeCrc32C(crc, b);
+            _crc = crc;
+            return;
+        }
         var t = Crc32.Tables;
         var i = 0;
         var len = data.Length;
