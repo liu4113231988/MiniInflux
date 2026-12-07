@@ -20,7 +20,8 @@ args = p.parse_args()
 server = args.server.resolve()
 cli = args.cli.resolve()
 with tempfile.TemporaryDirectory() as temp:
-    root = Path(temp)
+    # Windows TEMP can use an 8.3 alias; assert against the resolved directory.
+    root = Path(temp).resolve(strict=True)
     with socket.socket() as bind:
         bind.bind(("127.0.0.1", 0))
         port = bind.getsockname()[1]
@@ -81,7 +82,8 @@ with tempfile.TemporaryDirectory() as temp:
         wrong_path = subprocess.run([str(cli), "repack", "--data", str(missing),
                                      "--output", str(root / "repacked")],
                                     cwd=root, capture_output=True, text=True, timeout=15)
-        assert wrong_path.returncode == 2 and str(missing) in wrong_path.stderr, wrong_path
+        assert wrong_path.returncode == 2, wrong_path
+        assert os.path.normcase(f"--data directory not found: '{missing}'") in os.path.normcase(wrong_path.stderr), wrong_path
         assert not missing.parent.exists()
 
         manifest = root / "data" / "meta" / "manifest.json"
