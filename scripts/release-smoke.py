@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory() as temp:
                        cwd=root, check=True, timeout=15)
         repack_help = subprocess.run([str(cli), "repack", "--help"], cwd=root,
                                      capture_output=True, text=True, check=True, timeout=15)
-        assert "--output" in repack_help.stdout and "--reencode" in repack_help.stdout, repack_help
+        assert all(flag in repack_help.stdout for flag in ("--output", "--reencode", "--high-compression")), repack_help
         missing = root / "missing-parent" / "data"
         wrong_path = subprocess.run([str(cli), "repack", "--data", str(missing),
                                      "--output", str(root / "repacked")],
@@ -100,9 +100,10 @@ with tempfile.TemporaryDirectory() as temp:
         manifest.unlink()
         repack = subprocess.run([str(cli), "repack", "--data", str(root / "data"),
                                  "--output", str(root / "repacked"), "--db", "smoke",
-                                 "--target-mib", "256", "--reencode", "--format", "json"],
+                                 "--target-mib", "256", "--reencode", "--high-compression", "--format", "json"],
                                 cwd=root, capture_output=True, text=True, check=True, timeout=30)
-        assert json.loads(repack.stdout)["Reencode"] is True, repack
+        repack_report = json.loads(repack.stdout)
+        assert repack_report["Reencode"] is True and repack_report["HighCompression"] is True, repack
         assert not manifest.exists()
         assert manifest.with_suffix(".json.bak").read_bytes() == backup_bytes
         assert (root / "repacked" / "meta" / "manifest.json").is_file()

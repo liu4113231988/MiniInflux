@@ -130,6 +130,57 @@ public sealed class OfflineRepackTests(ITestOutputHelper log) : IDisposable
     }
 
     [Fact]
+    public void RepackCli_HighCompressionShrinksLargeBrotliBlocksAndPreservesValues()
+    {
+        var source = Path.Combine(_root, "source");
+        var target = Path.Combine(_root, "target");
+        var random = new Random(812);
+        long timestamp = 1_750_000_000_000_000_000;
+        var points = new List<Point>();
+        for (int i = 0; i < 20_000; i++)
+        {
+            timestamp += 1_000_000_000L + random.Next(0, 12) * 10_000_000L;
+            var point = PointAt(timestamp, 9_007_199_254_740_993L + i / 23 + i % 17);
+            point.Fields["f"] = FieldValue.FromDouble(random.NextDouble());
+            points.Add(point);
+        }
+        using (var engine = Open(source))
+        {
+            engine.Write("plant", "autogen", points);
+            engine.FlushAll();
+        }
+
+        var hashes = Hashes(source);
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var status = ManagementCli.TryRun(
+            ["repack", "--data", source, "--output", target, "--high-compression", "--format", "json"],
+            new MiniInfluxOptions { DataPath = source }, stdout, stderr);
+        Assert.True(status == 0, stderr.ToString());
+        using var report = JsonDocument.Parse(stdout.ToString());
+        Assert.True(report.RootElement.GetProperty("HighCompression").GetBoolean());
+        Assert.Equal(1, report.RootElement.GetProperty("FilesBefore").GetInt64());
+        Assert.True(report.RootElement.GetProperty("BytesAfter").GetInt64() <
+            report.RootElement.GetProperty("BytesBefore").GetInt64(), stdout.ToString());
+        Assert.Equal(hashes.OrderBy(x => x.Key), Hashes(source).OrderBy(x => x.Key));
+
+        var original = Assert.Single(Directory.GetFiles(source, "*.seg", SearchOption.AllDirectories));
+        var packed = Assert.Single(Directory.GetFiles(target, "*.seg", SearchOption.AllDirectories));
+        var originalMetadata = SegmentReader.ReadMetadata(original).OrderBy(m => m.Field).ToArray();
+        var packedMetadata = SegmentReader.ReadMetadata(packed).OrderBy(m => m.Field).ToArray();
+        Assert.Equal(originalMetadata, packedMetadata);
+        Assert.All(packedMetadata, m => Assert.Equal(points.Count, m.PointCount));
+        Assert.Contains(packedMetadata, m => m.ValueCompression == BlockCompressionKind.None);
+        Assert.Contains(packedMetadata, m => m.TimestampCompression == BlockCompressionKind.Brotli);
+
+        using var reopened = Open(target);
+        reopened.Recover();
+        static (long, long, long) Read(Point p) =>
+            (p.TimestampNs, p.Fields["v"].Integer, BitConverter.DoubleToInt64Bits(p.Fields["f"].Float));
+        Assert.Equal(points.Select(Read), reopened.ReadAllPoints("plant", "autogen", "cpu", null, null).Select(Read));
+    }
+
+    [Fact]
     public void RepackCli_RejectsInUseOrCorruptSourceAndLeavesDestinationAbsent()
     {
         var source = Path.Combine(_root, "source");
@@ -237,28 +288,32 @@ public sealed class OfflineRepackTests(ITestOutputHelper log) : IDisposable
     [Fact]
     public void Repack_UsesPhysicalFileLimitAndKeepsAllValues()
     {
-        using var engine = Open(_root);
-        var rng = new Random(17);
-        var chars = new byte[420];
-        for (int batch = 0; batch < 18; batch++)
+        (long TimestampNs, string? Value)[] before;
+        using (var engine = Open(_root))
         {
-            var points = new List<Point>();
-            for (var i = 0; i < 900; i++)
+            var rng = new Random(17);
+            var chars = new byte[420];
+            for (int batch = 0; batch < 18; batch++)
             {
-                rng.NextBytes(chars);
-                points.Add(new Point
+                var points = new List<Point>();
+                for (var i = 0; i < 900; i++)
                 {
-                    Measurement = "cpu", TimestampNs = batch * 1000L + i, Tags = [],
-                    Fields = new() { ["text"] = FieldValue.FromString(Convert.ToBase64String(chars)) }
-                });
+                    rng.NextBytes(chars);
+                    points.Add(new Point
+                    {
+                        Measurement = "cpu", TimestampNs = batch * 1000L + i, Tags = [],
+                        Fields = new() { ["text"] = FieldValue.FromString(Convert.ToBase64String(chars)) }
+                    });
+                }
+                engine.Write("plant", "autogen", points);
+                engine.FlushAll();
             }
-            engine.Write("plant", "autogen", points);
-            engine.FlushAll();
+            before = engine.ReadAllPoints("plant", "autogen", "cpu", null, null)
+                .Select(p => (p.TimestampNs, p.Fields["text"].String)).ToArray();
+            var report = OfflineShardRepacker.Run(engine, "plant", null, 1);
+            Assert.InRange(report.FilesAfter, 2, 17);
         }
-        var before = engine.ReadAllPoints("plant", "autogen", "cpu", null, null)
-            .Select(p => (p.TimestampNs, p.Fields["text"].String)).ToArray();
-        var report = OfflineShardRepacker.Run(engine, "plant", null, 1);
-        Assert.InRange(report.FilesAfter, 2, 17);
+
         Assert.All(Directory.GetFiles(_root, "*.seg", SearchOption.AllDirectories),
             path => Assert.InRange(new FileInfo(path).Length, 1, 1024 * 1024));
         using var reopened = Open(_root);
