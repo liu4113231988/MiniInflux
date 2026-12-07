@@ -270,8 +270,14 @@ public static class SegmentReader
         HashSet<string>? allowedTagsCanonical)
     {
         var indexed = ReadIndexedColumns(path, requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical);
-        if (indexed != null) return indexed;
-        var result = new List<SegmentColumn>();
+        return indexed ?? EnumerateSegmentColumns(path, requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical).ToList();
+    }
+
+    internal static IEnumerable<SegmentColumn> EnumerateSegmentColumns(
+        string path, HashSet<string>? requestedFields, string? measurement,
+        long? minTimeNs, long? maxTimeNs, HashSet<string>? allowedTagsCanonical,
+        Func<string, long, long, bool>? canReadColumn = null, CancellationToken cancellationToken = default)
+    {
         using var ms = OpenSegmentForSequentialRead(path, out var dataLength, out var fileLength);
         using var br = new BinaryReader(ms, Encoding.UTF8);
         if (br.ReadUInt32() != Magic) throw new InvalidDataException("invalid segment magic");
@@ -280,6 +286,7 @@ public static class SegmentReader
 
         for (int i = 0; i < count; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             // The metadata block follows the columns, so never decode past the column area.
             if (ms.Position >= dataLength) break;
 
@@ -289,15 +296,15 @@ public static class SegmentReader
             br.ReadInt32(); // point count (unused)
 
             // Projection and predicate pushdown: skip reading compressed data for irrelevant columns.
-            if (!ShouldReadColumn(requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical, m, tags, f, min, max))
+            if (!ShouldReadColumn(requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical, m, tags, f, min, max) ||
+                (canReadColumn != null && !canReadColumn(tags, min, max)))
             {
                 SkipColumnPayload(version, br, ms);
                 continue;
             }
 
-            result.Add(ReadColumnBody(br, ms, version, path, fileLength, i, m, tags, f, k, min, max));
+            yield return ReadColumnBody(br, ms, version, path, fileLength, i, m, tags, f, k, min, max);
         }
-        return result;
     }
 
     /// <summary>

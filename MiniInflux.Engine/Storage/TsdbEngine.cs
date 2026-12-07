@@ -1235,56 +1235,65 @@ public class TsdbEngine : IDisposable
     }
 
     /// <summary>
-    /// Single-pass global descending read across all series in a measurement for
-    /// "ORDER BY time DESC ... LIMIT n" queries. Uses cached segment metadata to walk segments
-    /// newest-first and stops as soon as the limit is satisfied, rejecting points older than the
-    /// current kth-newest cutoff. This avoids the per-series scan and the full-scan fallback that
-    /// previously materialized far more points than needed on high-cardinality measurements with
-    /// many segments or field-misaligned columns.
-    /// Returns null when no bounded limit is provided so callers can fall back.
+    /// Read the latest distinct series/timestamp rows. Keep at most LIMIT rows and
+    /// decode one column at a time, using the current cutoff to skip older columns.
     /// </summary>
     public DescendingSeriesReadResult? TryReadGlobalDescending(
         string db, string rp, string measurement, long? min, long? max,
         HashSet<string>? requestedFields, HashSet<string>? allowedTagsCanonical,
         int? limit, CancellationToken cancellationToken)
     {
-        min = ApplyRetentionMin(db, rp, min);
-        using var segmentRead = AcquireSegmentRead(cancellationToken);
         if (!limit.HasValue || limit.Value <= 0)
             return null;
 
+        using var segmentRead = AcquireSegmentRead(cancellationToken);
+        _queryGate.Wait(cancellationToken);
+        try
+        {
+            return ReadGlobalDescending(db, rp, measurement, ApplyRetentionMin(db, rp, min), max,
+                requestedFields, allowedTagsCanonical, limit.Value, cancellationToken);
+        }
+        finally { _queryGate.Release(); }
+    }
+
+    private DescendingSeriesReadResult ReadGlobalDescending(
+        string db, string rp, string measurement, long? min, long? max,
+        HashSet<string>? requestedFields, HashSet<string>? allowedTagsCanonical,
+        int limit, CancellationToken cancellationToken)
+    {
+        var window = new RecentPointWindow(this, limit);
         var key = K(db, rp);
         var lk = GetLock(key);
         lk.EnterReadLock();
-        List<(string Tags, long Ts, Point Point)> bufferRows;
         try
         {
-            bufferRows = ReadGlobalBufferedPoints(key, measurement, min, max, requestedFields, allowedTagsCanonical);
+            foreach (var point in BufferedCandidates(key, measurement, allowedTagsCanonical))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var tags = point.SeriesKey.TagsCanonical;
+                var ts = point.Compact.TimestampNs;
+                if (!Match(point, measurement, min, max) || !window.CanReach(ts, tags)) continue;
+                for (var i = 0; i < point.Series.FieldNames.Length; i++)
+                {
+                    var field = point.Series.FieldNames[i];
+                    if (point.Compact.Values[i] is { } value && (requestedFields == null || requestedFields.Contains(field)))
+                        window.Add(ts, tags, field, value, point.Seq);
+                }
+            }
         }
         finally { lk.ExitReadLock(); }
 
-        // Buffer holds the newest writes and wins over segments for the same field.
-        var result = new Dictionary<(string Tags, long Ts), Point>();
-        foreach (var (tags, ts, point) in bufferRows)
-        {
-            if (result.TryGetValue((tags, ts), out var existing))
-            {
-                foreach (var field in point.Fields)
-                    existing.Fields[field.Key] = field.Value;
-            }
-            else
-            {
-                result[(tags, ts)] = point;
-            }
-        }
+        var segments = ListReadableSegments(db, rp, min, max);
+        var candidates = new List<(string Path, long MaxTime, int Recency)>();
+        bool CanReadColumn(string tags, long start, long end) =>
+            window.CanReach(Math.Min(end, max ?? long.MaxValue), tags) &&
+            !_tombstones.IsColumnDeleted(db, measurement, tags, start, end, rp);
 
-        long cutoff = limit.HasValue && result.Count >= limit.Value ? KthLargestTimestamp(result, limit.Value) : long.MinValue;
-
-        var candidates = new List<(string Path, long MaxTime)>();
-        foreach (var (segPath, _) in ListReadableSegments(db, rp, min, max))
+        for (var i = 0; i < segments.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var maxTime = long.MinValue;
+            var segPath = segments[i].SegPath;
+            long? maxTime = null;
             try
             {
                 foreach (var m in ReadSegmentMetadataCached(segPath, db, rp).Metas)
@@ -1294,51 +1303,126 @@ public class TsdbEngine : IDisposable
                     if (requestedFields != null && !requestedFields.Contains(m.Field)) continue;
                     if (min.HasValue && m.MaxTime < min.Value) continue;
                     if (max.HasValue && m.MinTime > max.Value) continue;
-                    if (m.MaxTime > maxTime) maxTime = m.MaxTime;
+                    var upper = Math.Min(m.MaxTime, max ?? long.MaxValue);
+                    if (window.CanReach(upper, m.TagsCanonical) && (maxTime == null || upper > maxTime.Value))
+                        maxTime = upper;
                 }
             }
             catch (InvalidDataException) { }
             catch (FileNotFoundException) { }
-            if (maxTime != long.MinValue) candidates.Add((segPath, maxTime));
+            // Buffer sequences are positive. Negative segment priorities preserve the
+            // manifest's last-write order even when segments are scanned by time bounds.
+            if (maxTime.HasValue) candidates.Add((segPath, maxTime.Value, i - segments.Count));
         }
-        candidates.Sort((a, b) => b.MaxTime.CompareTo(a.MaxTime));
+        candidates.Sort(static (a, b) =>
+        {
+            var cmp = b.MaxTime.CompareTo(a.MaxTime);
+            return cmp != 0 ? cmp : b.Recency.CompareTo(a.Recency);
+        });
 
         var segmentColumnsRead = 0;
-        var stopReason = "segments-exhausted";
-        foreach (var (segPath, segMaxTime) in candidates)
+        foreach (var (segPath, segMaxTime, recency) in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (result.Count >= limit.Value && segMaxTime <= cutoff)
-            {
-                stopReason = "segment-limit";
+            // A segment ending at the cutoff may still contain a better tie or another
+            // field for a row already in the window.
+            if (segMaxTime < window.Cutoff)
                 break;
-            }
-
-            List<SegmentColumn> columns;
-            try { columns = ReadSegmentColumns(db, rp, segPath, requestedFields, measurement, min, max, allowedTagsCanonical); }
-            catch (InvalidDataException) { continue; }
-            catch (FileNotFoundException) { continue; }
-            segmentColumnsRead += columns.Count;
-
-            AddGlobalSegmentColumns(result, columns, cutoff);
-            if (result.Count >= limit.Value)
+            try
             {
-                cutoff = KthLargestTimestamp(result, limit.Value);
-                TrimResultBelowCutoff(result, cutoff);
+                foreach (var column in SegmentReader.EnumerateSegmentColumns(segPath, requestedFields, measurement,
+                    min, max, allowedTagsCanonical, CanReadColumn, cancellationToken))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    segmentColumnsRead++;
+                    var (timestamps, values) = _tombstones.FilterColumnDeleted(db, measurement, column.TagsCanonical,
+                        column.Timestamps, column.Values, rp);
+                    var end = timestamps.Count - 1;
+                    if (max.HasValue)
+                    {
+                        var index = timestamps.BinarySearch(max.Value);
+                        end = index >= 0 ? index : ~index - 1;
+                    }
+                    for (var i = end; i >= 0; i--)
+                    {
+                        var ts = timestamps[i];
+                        if (ts < min || !window.CanReach(ts, column.TagsCanonical)) break;
+                        window.Add(ts, column.TagsCanonical, column.Field, values[i], recency);
+                    }
+                }
             }
+            catch (InvalidDataException) { }
+            catch (FileNotFoundException) { }
         }
 
-        if (result.Count >= limit.Value)
-            stopReason = "segment-limit";
+        return new DescendingSeriesReadResult(window.ToPoints(measurement), segmentColumnsRead, 0,
+            window.IsFull ? "segment-limit" : "segments-exhausted");
+    }
 
-        var ordered = result.OrderByDescending(kv => kv.Key.Item2)
-            .ThenBy(kv => kv.Key.Item1, StringComparer.Ordinal)
-            .ToList();
-        var points = new List<Point>(Math.Min(ordered.Count, limit.Value));
-        for (var i = 0; i < ordered.Count && i < limit.Value; i++)
-            points.Add(ordered[i].Value);
+    private sealed class RecentPointWindow(TsdbEngine engine, int limit)
+    {
+        private static readonly IComparer<(long Ts, string Tags)> WorstFirst =
+            Comparer<(long Ts, string Tags)>.Create(static (a, b) =>
+            {
+                var cmp = a.Ts.CompareTo(b.Ts);
+                return cmp != 0 ? cmp : string.CompareOrdinal(b.Tags, a.Tags);
+            });
 
-        return new DescendingSeriesReadResult(points, segmentColumnsRead, 0, stopReason);
+        private sealed class Row(long estimatedBytes)
+        {
+            public readonly Dictionary<string, (FieldValue Value, long Recency)> Fields = new(StringComparer.Ordinal);
+            public long EstimatedBytes = estimatedBytes;
+        }
+
+        private readonly Dictionary<(long Ts, string Tags), Row> _rows = [];
+        private readonly PriorityQueue<(long Ts, string Tags), (long Ts, string Tags)> _queue = new(WorstFirst);
+        private long _estimatedBytes;
+
+        public bool IsFull => _rows.Count == limit;
+        public long Cutoff => IsFull ? _queue.Peek().Ts : long.MinValue;
+        public bool CanReach(long ts, string tags) => !IsFull || WorstFirst.Compare((ts, tags), _queue.Peek()) >= 0;
+
+        public void Add(long ts, string tags, string field, FieldValue value, long recency)
+        {
+            var key = (ts, tags);
+            if (!_rows.TryGetValue(key, out var row))
+            {
+                if (IsFull)
+                {
+                    if (WorstFirst.Compare(key, _queue.Peek()) <= 0) return;
+                    var oldest = _queue.Dequeue();
+                    _rows.Remove(oldest, out var removed);
+                    _estimatedBytes -= removed!.EstimatedBytes;
+                }
+                row = new Row(384 + 4L * tags.Length);
+                _estimatedBytes += row.EstimatedBytes;
+                _rows.Add(key, row);
+                _queue.Enqueue(key, key);
+            }
+
+            var extra = 96 + 2L * (field.Length + (value.String?.Length ?? 0L));
+            if (row.Fields.TryGetValue(field, out var existing))
+            {
+                if (existing.Recency > recency) return;
+                extra = 2L * ((value.String?.Length ?? 0L) - (existing.Value.String?.Length ?? 0L));
+            }
+            row.EstimatedBytes += extra;
+            _estimatedBytes += extra;
+            engine.CheckStreamMemoryBudget(_estimatedBytes);
+            row.Fields[field] = (value, recency);
+        }
+
+        public List<Point> ToPoints(string measurement) => _rows
+            .OrderByDescending(row => row.Key.Ts)
+            .ThenBy(row => row.Key.Tags, StringComparer.Ordinal)
+            .Select(row => new Point
+            {
+                Measurement = measurement,
+                TimestampNs = row.Key.Ts,
+                TagsCanonical = row.Key.Tags,
+                Tags = ParseTags(row.Key.Tags),
+                Fields = row.Value.Fields.ToDictionary(field => field.Key, field => field.Value.Value, StringComparer.Ordinal)
+            }).ToList();
     }
 
     /// <summary>
@@ -1510,55 +1594,6 @@ public class TsdbEngine : IDisposable
             result.Add((buffered.SeriesKey.TagsCanonical, point.TimestampNs, point));
         }
         return result;
-    }
-
-    private static void AddGlobalSegmentColumns(Dictionary<(string, long), Point> result, List<SegmentColumn> columns, long cutoff)
-    {
-        var tagCache = new Dictionary<string, KeyValuePair<string, string>[]>(StringComparer.Ordinal);
-        foreach (var column in columns)
-        {
-            var tags = ParseTagsCached(column.TagsCanonical, tagCache);
-            for (var i = column.Timestamps.Count - 1; i >= 0; i--)
-            {
-                var ts = column.Timestamps[i];
-                if (ts < cutoff) break; // timestamps ascend within a column, so the rest are older
-                if (result.TryGetValue((column.TagsCanonical, ts), out var existing))
-                {
-                    if (!existing.Fields.ContainsKey(column.Field))
-                        existing.Fields[column.Field] = column.Values[i];
-                }
-                else
-                {
-                    result[(column.TagsCanonical, ts)] = new Point
-                    {
-                        Measurement = column.Measurement,
-                        Tags = tags,
-                        TimestampNs = ts,
-                        Fields = new Dictionary<string, FieldValue>(StringComparer.Ordinal) { [column.Field] = column.Values[i] }
-                    };
-                }
-            }
-        }
-    }
-
-    private static long KthLargestTimestamp(Dictionary<(string, long), Point> result, int limit)
-    {
-        var ts = new long[result.Count];
-        var i = 0;
-        foreach (var kv in result) ts[i++] = kv.Key.Item2;
-        Array.Sort(ts);
-        return ts[ts.Length - limit];
-    }
-
-    private static void TrimResultBelowCutoff(Dictionary<(string, long), Point> result, long cutoff)
-    {
-        List<(string, long)>? toRemove = null;
-        foreach (var kv in result)
-            if (kv.Key.Item2 < cutoff)
-                (toRemove ??= []).Add(kv.Key);
-        if (toRemove == null) return;
-        foreach (var key in toRemove)
-            result.Remove(key);
     }
 
     public IEnumerable<Point> EnumeratePoints(string db, string rp, string? meas, long? min, long? max,

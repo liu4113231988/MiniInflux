@@ -116,7 +116,55 @@ public class MediumPriorityFixTests : IDisposable
         Assert.Equal(3.0, rows[1][^1]);
     }
 
-[Fact]
+    [Fact]
+    public async Task RawDescLimit_LargeSegments_PrunesColumnsAndMergesRowsAtCutoff()
+    {
+        using var engine = new TsdbEngine(_testDir, flushThreshold: 100_000, walFsync: false,
+            flushIntervalMs: 0, compactionIntervalMs: 0, maxQueryMemoryBytes: 64 * 1024);
+        List<Point> historical =
+        [
+            Point("INDEX", "quality", 10, "a", 2000),
+            Point("INDEX", "quality", 20, "b", 2000),
+            Point("INDEX", "value", 1, "a", 2000),
+            Point("INDEX", "value", 2, "b", 2000),
+        ];
+        for (var series = 0; series < 240; series++)
+            for (var time = 1; time <= 128; time++)
+                historical.Add(Point("INDEX", "value", time, $"old{series:000}", time));
+        await engine.WriteAsync("testdb", "autogen", historical);
+        engine.FlushAll();
+
+        await engine.WriteAsync("testdb", "autogen",
+        [
+            Point("INDEX", "value", 22, "b", 2000),
+            Point("INDEX", "value", 30, "z", 2000),
+            Point("INDEX", "value", 99, "a", 2001),
+        ]);
+        engine.FlushAll();
+        engine.DeleteFromMeasurement("testdb", "autogen", "INDEX", 2_001_000_000_000, 2_001_000_000_000);
+        await engine.WriteAsync("testdb", "autogen", [Point("INDEX", "value", 11, "a", 2000)]);
+
+        var executor = new QueryExecutor();
+        var outcome = executor.ExecuteWithReport(engine, "testdb", "SELECT * FROM \"INDEX\" ORDER BY time DESC LIMIT 2");
+        Assert.Null(outcome.Response.Results[0].Error);
+        Assert.InRange(outcome.Report.SegmentColumnsRead, 1, 8);
+        var seriesResult = Assert.Single(outcome.Response.Results[0].Series!);
+        var host = seriesResult.Columns.IndexOf("host");
+        var quality = seriesResult.Columns.IndexOf("quality");
+        var value = seriesResult.Columns.IndexOf("value");
+        Assert.Collection(seriesResult.Values,
+            row => Assert.Equal(("a", 10.0, 11.0), (row[host], row[quality], row[value])),
+            row => Assert.Equal(("b", 20.0, 22.0), (row[host], row[quality], row[value])));
+
+        var bounded = executor.ExecuteWithReport(engine, "testdb",
+            "SELECT * FROM \"INDEX\" WHERE time > 126s AND time < 2000s ORDER BY time DESC LIMIT 1 OFFSET 1");
+        Assert.Null(bounded.Response.Results[0].Error);
+        var row = Assert.Single(Assert.Single(bounded.Response.Results[0].Series!).Values);
+        Assert.Equal("old001", row[host]);
+        Assert.Equal(128.0, row[value]);
+    }
+
+    [Fact]
     public async Task RawDescLimit_GlobalRead_ReturnsNewestAcrossSeriesAndSegments()
     {
         using var engine = new TsdbEngine(_testDir, flushThreshold: 3);

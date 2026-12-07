@@ -1345,8 +1345,7 @@ public sealed class QueryExecutor
         if (fields.Count == 0)
             return null;
 
-        var series = seriesFilter ?? e.ListSeries(sourceDb, q.Measurement).ToHashSet(StringComparer.Ordinal);
-        if (series.Count == 0)
+        if (seriesFilter?.Count == 0)
             return null;
 
         var rowLimit = EffectiveRowLimit(maxResponseRows, q.Limit);
@@ -1366,6 +1365,7 @@ public sealed class QueryExecutor
         var fieldSet = new HashSet<string>(fields, StringComparer.Ordinal);
         var groupedByTags = q.GroupByTags.Count > 0 || q.GroupByAllTags;
         var globalReadUsed = false;
+        var fallbackSeriesCount = 0;
 
         // Single-pass global descending read across all series. This walks segments newest-first
         // and stops once the limit is satisfied, avoiding the per-series scan and the full-scan
@@ -1389,7 +1389,7 @@ public sealed class QueryExecutor
                         row.Add(point.Tags.TryGetValue(tag, out var value) ? value : null);
                     foreach (var field in fields)
                         row.Add(point.Fields.TryGetValue(field, out var fv) ? fv.ToObject() : null);
-                    rows.Add((point.TimestampNs, row, ToCanonicalTagKey(point.Tags)));
+                    rows.Add((point.TimestampNs, row, point.TagsCanonical ?? ToCanonicalTagKey(point.Tags)));
                 }
                 segmentColumnsRead += globalRead.SegmentColumnsRead;
                 report.LimitPushdownStopReason = globalRead.LimitPushdownStopReason;
@@ -1399,6 +1399,10 @@ public sealed class QueryExecutor
 
         if (!globalReadUsed)
         {
+            var series = seriesFilter ?? e.ListSeries(sourceDb, q.Measurement).ToHashSet(StringComparer.Ordinal);
+            if (series.Count == 0)
+                return null;
+            fallbackSeriesCount = series.Count;
             // Per-series path: used for GROUP BY tags, or when the global read was unavailable.
             if (!groupedByTags)
                 usedFallbackForSeries = true;
@@ -1458,7 +1462,7 @@ public sealed class QueryExecutor
         report.SegmentColumnsRead += segmentColumnsRead;
         report.PointsMaterialized = pointsMaterialized;
         if (!globalReadUsed)
-            report.LimitPushdownStopReason = usedFallbackForSeries ? "mixed-fallback" : (series.Count == 1 ? "segment-limit" : "series-limit");
+            report.LimitPushdownStopReason = usedFallbackForSeries ? "mixed-fallback" : (fallbackSeriesCount == 1 ? "segment-limit" : "series-limit");
         report.EstimatedInputBytes = inputBytes;
         report.EstimatedResultBytes = resultBytes;
         report.PeakEstimatedMemoryBytes = Math.Max(report.PeakEstimatedMemoryBytes, inputBytes + resultBytes);
