@@ -691,17 +691,19 @@ public sealed class QueryExecutor
     List<QuerySeries>? ShowSeries(TsdbEngine e, string? db, ParsedQuery q)
     {
         Req(db);
-        var rows = new List<List<object?>>();
-        foreach (var meas in ResolveFilteredMeasurements(e, db!, q))
+        var hasTagFilters = HasTagFilters(q);
+        IEnumerable<(string Measurement, string Tags)> MatchingSeries()
         {
-            foreach (var series in e.ListSeries(db!, meas))
+            foreach (var measurement in ResolveFilteredMeasurements(e, db!, q))
+            foreach (var tags in e.ListSeries(db!, measurement))
             {
-                if (HasTagFilters(q) && !PassesTagFilters(ParseTagsCanonical(series), q))
-                    continue;
-                rows.Add([FormatSeriesKey(meas, series)]);
+                if (!hasTagFilters || PassesTagFilters(ParseTagsCanonical(tags), q))
+                    yield return (measurement, tags);
             }
         }
-        return [new() { Name = "series", Columns = ["key"], Values = ApplyShowWindow(rows, q) }];
+        var rows = ApplyShowWindow(MatchingSeries(), q)
+            .Select(series => new List<object?> { FormatSeriesKey(series.Measurement, series.Tags) }).ToList();
+        return [new() { Name = "series", Columns = ["key"], Values = rows }];
     }
 
     /// <summary>

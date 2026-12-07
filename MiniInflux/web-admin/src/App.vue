@@ -26,6 +26,9 @@ const error = ref('')
 const notice = ref('')
 const overview = ref(null)
 const databases = ref([])
+const catalog = ref(null)
+const catalogPageSize = 100
+let catalogRequest
 const queries = ref([])
 const backupPath = ref('./backup/admin-snapshot')
 const restorePath = ref('./backup/admin-snapshot')
@@ -82,6 +85,7 @@ function buildHeaders(includeJson = false) {
 function clearProtectedData() {
   overview.value = null
   databases.value = []
+  closeCatalog()
   queries.value = []
   tokens.value = []
   createdToken.value = null
@@ -188,6 +192,48 @@ async function loadOverview() {
 
 async function loadDatabases() {
   databases.value = await api('/admin/api/databases')
+  if (catalog.value && !databases.value.some(db => db.name === catalog.value.db)) closeCatalog()
+}
+
+function closeCatalog() {
+  catalogRequest?.abort()
+  catalogRequest = undefined
+  catalog.value = null
+}
+
+function toggleCatalog(db, kind) {
+  if (catalog.value?.db === db && catalog.value.kind === kind) {
+    closeCatalog()
+    return
+  }
+  return loadCatalogPage(db, kind, 1)
+}
+
+async function loadCatalogPage(db, kind, page) {
+  catalogRequest?.abort()
+  const request = new AbortController()
+  catalogRequest = request
+  catalog.value = { db, kind, page, rows: [], hasNext: false, loading: true, error: '' }
+  try {
+    const statement = kind === 'measurements' ? 'SHOW MEASUREMENTS' : 'SHOW SERIES'
+    const response = await execAdminQuery(
+      `${statement} LIMIT ${catalogPageSize + 1} OFFSET ${(page - 1) * catalogPageSize}`,
+      db, request.signal
+    )
+    if (catalogRequest !== request) return
+    const result = response.results[0]
+    if (result.error) throw new Error(result.error)
+    const rows = (result.series?.[0]?.values ?? []).map(([name]) => name)
+    catalog.value.rows = rows.slice(0, catalogPageSize)
+    catalog.value.hasNext = rows.length > catalogPageSize
+  } catch (ex) {
+    if (catalogRequest === request) catalog.value.error = ex.message
+  } finally {
+    if (catalogRequest === request) {
+      catalog.value.loading = false
+      catalogRequest = undefined
+    }
+  }
 }
 
 async function loadQueries() {
@@ -227,11 +273,12 @@ function copyText(text) {
   }
 }
 
-async function execAdminQuery(q) {
+async function execAdminQuery(q, db, signal) {
   return api('/admin/api/query', {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ q }).toString()
+    body: new URLSearchParams({ q, ...(db ? { db } : {}) }).toString()
   })
 }
 
@@ -343,14 +390,7 @@ async function loadQueryPage(page) {
     const statement = queryPagingEnabled.value
       ? `${queryBaseStatement.value} LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`
       : queryBaseStatement.value
-    queryResult.value = await api('/admin/api/query', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        q: statement,
-        ...(queryDb.value ? { db: queryDb.value } : {})
-      }).toString()
-    })
+    queryResult.value = await execAdminQuery(statement, queryDb.value)
     queryPage.value = page
     // InfluxQL applies LIMIT/OFFSET during execution. A full page means another page may exist;
     // selecting it issues a fresh server query instead of retaining the prior pages in the browser.
@@ -423,6 +463,10 @@ async function refreshAll() {
   try {
     await loadSession()
     if (signedIn.value) await loadProtectedData()
+    if (activeTab.value === 'databases' && catalog.value) {
+      const { db, kind, page } = catalog.value
+      await loadCatalogPage(db, kind, page)
+    }
   } catch (ex) {
     error.value = ex.message
   } finally {
@@ -676,14 +720,47 @@ onMounted(async () => {
               <div class="subtle">默认 RP: {{ db.defaultRetentionPolicy }}</div>
             </div>
             <div class="pill-row">
-              <span class="pill">{{ db.measurementCount }} measurements</span>
-              <span class="pill">{{ db.seriesCardinality }} series</span>
+              <button type="button" class="pill catalog-pill"
+                :aria-expanded="catalog?.db === db.name && catalog.kind === 'measurements'"
+                :aria-controls="`catalog-${encodeURIComponent(db.name)}`"
+                @click="toggleCatalog(db.name, 'measurements')">{{ db.measurementCount }} measurements</button>
+              <button type="button" class="pill catalog-pill"
+                :aria-expanded="catalog?.db === db.name && catalog.kind === 'series'"
+                :aria-controls="`catalog-${encodeURIComponent(db.name)}`"
+                @click="toggleCatalog(db.name, 'series')">{{ db.seriesCardinality }} series</button>
               <span class="pill">{{ db.shardCount }} shards</span>
               <span class="pill">{{ db.segmentCount }} segments</span>
               <span class="pill">{{ formatBytes(db.sizeBytes) }}</span>
               <button class="danger" style="min-height:30px; padding:6px 10px" :disabled="busy" @click="dropDatabase(db.name)">删除</button>
             </div>
           </div>
+          <section :id="`catalog-${encodeURIComponent(db.name)}`" v-show="catalog?.db === db.name" class="catalog">
+            <template v-if="catalog?.db === db.name">
+              <div class="row between catalog-heading">
+                <h2 class="section-title">{{ catalog.kind === 'measurements' ? 'Measurements 明细' : 'Series 明细' }}</h2>
+                <div v-if="catalog.loading || catalog.page > 1 || catalog.hasNext"
+                  class="pagination" aria-label="数据库明细分页">
+                  <span>第 {{ catalog.page }} 页</span>
+                  <button type="button" :disabled="catalog.loading || catalog.page <= 1"
+                    @click="loadCatalogPage(db.name, catalog.kind, catalog.page - 1)">上一页</button>
+                  <button type="button" :disabled="catalog.loading || !catalog.hasNext"
+                    @click="loadCatalogPage(db.name, catalog.kind, catalog.page + 1)">下一页</button>
+                </div>
+              </div>
+              <div v-if="catalog.loading" class="subtle" role="status">正在加载明细…</div>
+              <div v-else-if="catalog.error" class="row catalog-error">
+                <span role="alert">{{ catalog.error }}</span>
+                <button type="button" @click="loadCatalogPage(db.name, catalog.kind, catalog.page)">重试</button>
+              </div>
+              <div v-else-if="!catalog.rows.length" class="subtle" role="status">本页没有记录。</div>
+              <div v-else class="catalog-list">
+                <table class="table catalog-table">
+                  <thead><tr><th scope="col">{{ catalog.kind === 'measurements' ? 'Measurement 名称' : 'Series key' }}</th></tr></thead>
+                  <tbody><tr v-for="name in catalog.rows" :key="name"><td><code>{{ name }}</code></td></tr></tbody>
+                </table>
+              </div>
+            </template>
+          </section>
           <div class="table-wrap">
             <table class="table">
               <thead><tr><th>Retention Policy</th><th>Duration(ns)</th><th>Default</th><th>Shards</th><th>Segments</th><th>占用大小</th></tr></thead>
@@ -867,6 +944,18 @@ pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: ui-
 .between { justify-content: space-between; }
 .pill-row { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 .pill { display: inline-flex; align-items: center; min-height: 30px; padding: 0 10px; border-radius: 999px; background: #e8f0fe; color: #1d4ed8; font-size: 12px; font-weight: 650; }
+.catalog-pill { border-color: #bfd3fc; }
+.catalog-pill:hover { background: #d9e7ff; }
+.catalog-pill[aria-expanded="true"] { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.catalog { border: 1px solid #e2e8f0; border-radius: 8px; margin-top: 14px; padding: 12px; }
+.catalog-heading { align-items: center; gap: 8px; margin-bottom: 8px; }
+.catalog-heading h2 { margin: 0; }
+.catalog .pagination button, .catalog-error button { min-height: 32px; padding: 4px 10px; }
+.catalog-error { align-items: center; color: #991b1b; }
+.catalog-list { max-height: 24rem; overflow: auto; }
+.catalog-table { margin-top: 0; }
+.catalog-table th { position: sticky; top: 0; background: #f8fafc; }
+.catalog-table td { white-space: normal; overflow-wrap: anywhere; }
 .table-wrap { width: 100%; overflow-x: auto; }
 .table { width: 100%; border-collapse: collapse; margin-top: 14px; }
 .table th, .table td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #e5e7eb; vertical-align: top; white-space: nowrap; }
