@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Text;
 using MiniInflux.Net10.Model;
 using Block = MiniInflux.Net10.Storage.SegmentReader.OfflineBlock;
@@ -18,7 +21,9 @@ internal static class OfflineShardRepacker
     private const int ReencodeInputBytes = 512 * 1024;
     private readonly record struct Input(Block Block, int Precedence);
 
-    internal static ShardRepackResult Run(TsdbEngine engine, string? db, string? rp, int targetMiB, bool importOrdering = false, int catalogBlockLimit = MaxCatalogBlocks, bool reencode = false)
+    internal static ShardRepackResult Run(TsdbEngine engine, string? db, string? rp, int targetMiB,
+        bool importOrdering = false, int catalogBlockLimit = MaxCatalogBlocks, bool reencode = false,
+        bool highCompression = false)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(targetMiB, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(targetMiB, 512);
@@ -32,6 +37,8 @@ internal static class OfflineShardRepacker
 
         var shards = 0;
         long before = 0, after = 0, bytesBefore = 0, bytesAfter = 0;
+        var recompressor = highCompression ? new BlockRecompressor() : null;
+        var rewriteSingleFile = reencode || highCompression;
         foreach (var name in dbs)
         foreach (var policy in manifest.ListRetentionPolicies(name).Where(p => rp == null || p.Name == rp))
         {
@@ -56,7 +63,7 @@ internal static class OfflineShardRepacker
                 var size = files.Sum(path => new FileInfo(path).Length);
                 before += files.Length;
                 bytesBefore += size;
-                if (!reencode && files.Length < 2)
+                if (!rewriteSingleFile && files.Length < 2)
                 {
                     foreach (var _ in SegmentReader.ScanOfflineBlocks(files[0])) { }
                     after += files.Length;
@@ -65,13 +72,13 @@ internal static class OfflineShardRepacker
                 }
 
                 var drivePath = OperatingSystem.IsWindows() ? Path.GetPathRoot(files[0])! : dir;
-                using var writer = new PackedWriter(dir, target, new DriveInfo(drivePath));
+                using var writer = new PackedWriter(dir, target, new DriveInfo(drivePath), recompressor);
                 using (var reader = new BlockSource())
                     PackShard(files, writer, reader, catalogBlockLimit, reencode);
 
                 writer.Finish();
                 var packedSize = writer.Paths.Sum(path => new FileInfo(path).Length);
-                if (reencode && (packedSize > size || (packedSize == size && writer.Paths.Count >= files.Length)))
+                if (rewriteSingleFile && (packedSize > size || (packedSize == size && writer.Paths.Count >= files.Length)))
                 {
                     foreach (var path in writer.Paths) File.Delete(path);
                     after += files.Length;
@@ -90,6 +97,71 @@ internal static class OfflineShardRepacker
         // No retention pruning or tombstone retirement here. The copied catalog and tombstones
         // remain authoritative; compaction never drops historical points based on wall clock time.
         return new(shards, before, after, bytesBefore, bytesAfter);
+    }
+
+    private sealed class BlockRecompressor
+    {
+        internal const int StatsBytes = 3 * sizeof(double) + sizeof(int);
+        private const int BufferBytes = 4 * 1024 * 1024;
+        private const int Quality = 6;
+        private const int Window = 22;
+        private readonly byte[] _decoded = new byte[BufferBytes];
+        private readonly byte[] _compressed = new byte[BufferBytes];
+        private readonly ArrayBufferWriter<byte> _column = new();
+
+        public ReadOnlySpan<byte> Rewrite(ReadOnlySpan<byte> body, int headerLength, SegmentColumnMeta meta)
+        {
+            if (body.Length > BufferBytes ||
+                (meta.TimestampCompression != BlockCompressionKind.Brotli && meta.ValueCompression != BlockCompressionKind.Brotli))
+                return body;
+
+            var payload = body[headerLength..^StatsBytes];
+            var timestampLength = BinaryPrimitives.ReadInt32LittleEndian(payload);
+            var timestamps = payload.Slice(sizeof(int), timestampLength);
+            var valueBlock = payload[(sizeof(int) + timestampLength)..];
+            var valueLength = BinaryPrimitives.ReadInt32LittleEndian(valueBlock);
+            var values = valueBlock[sizeof(int)..];
+            if (values.Length != valueLength)
+                throw new InvalidDataException("invalid value payload length during repack");
+
+            var newTimestamps = _compressed.AsSpan(0, timestampLength);
+            var newValues = _compressed.AsSpan(timestampLength, valueLength);
+            int tsSize = Compress(timestamps, newTimestamps, meta.TimestampCompression);
+            int valueSize = Compress(values, newValues, meta.ValueCompression);
+            if (tsSize == 0 && valueSize == 0)
+                return body;
+
+            _column.ResetWrittenCount();
+            _column.Write(body[..headerLength]);
+            WritePayload(tsSize == 0 ? timestamps : newTimestamps[..tsSize]);
+            WritePayload(valueSize == 0 ? values : newValues[..valueSize]);
+            _column.Write(body[^StatsBytes..]);
+            return _column.WrittenSpan;
+        }
+
+        private int Compress(ReadOnlySpan<byte> source, Span<byte> destination, BlockCompressionKind compression)
+        {
+            // Only retune payloads that already use Brotli so readers keep the same decode path.
+            if (compression != BlockCompressionKind.Brotli || source.Length <= 1)
+                return 0;
+
+            using var decoder = new BrotliDecoder();
+            var status = decoder.Decompress(source, _decoded, out var consumed, out var decodedLength);
+            if (status == OperationStatus.DestinationTooSmall)
+                return 0;
+            if (status != OperationStatus.Done || consumed != source.Length)
+                throw new InvalidDataException("invalid Brotli payload during repack");
+
+            return BrotliEncoder.TryCompress(_decoded.AsSpan(0, decodedLength), destination[..^1],
+                out var written, Quality, Window) ? written : 0;
+        }
+
+        private void WritePayload(ReadOnlySpan<byte> payload)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(_column.GetSpan(sizeof(int)), payload.Length);
+            _column.Advance(sizeof(int));
+            _column.Write(payload);
+        }
     }
 
     private static void PackShard(string[] files, PackedWriter writer, BlockSource reader, int catalogBlockLimit, bool reencode)
@@ -384,7 +456,7 @@ internal static class OfflineShardRepacker
 
     // v4 writer with actual encoded lengths. Only one encoded block and the output footer
     // metadata are retained; CRC is streamed after patching the column count in the header.
-    private sealed class PackedWriter(string dir, long targetBytes, DriveInfo drive) : IDisposable
+    private sealed class PackedWriter(string dir, long targetBytes, DriveInfo drive, BlockRecompressor? recompressor) : IDisposable
     {
         private readonly List<SegmentColumnMeta> _metadata = [];
         private readonly byte[] _crcBuffer = new byte[128 * 1024];
@@ -409,6 +481,9 @@ internal static class OfflineShardRepacker
         public void Append(ReadOnlySpan<byte> body, SegmentColumnMeta meta)
         {
             var footerSize = FooterEntryBytes(meta);
+            // The footer entry stores the same metadata as the body header plus the trailing stats.
+            if (recompressor != null)
+                body = recompressor.Rewrite(body, (int)footerSize - BlockRecompressor.StatsBytes, meta);
             if (_metadata.Count > 0 && _file!.Position + body.Length + _footerBytes + footerSize + 28 > targetBytes)
                 Finish();
             if (_file == null)

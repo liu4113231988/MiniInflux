@@ -677,3 +677,12 @@ dotnet test .\MiniInflux.Tests\MiniInflux.Tests.csproj -nologo --no-restore
 普通 `repack` 和在线读写行为不变；此模式不跨 shard、不合并字符串块和大跨度间隔，不改源目录或 v4 格式。
 离线转换更耗 CPU，不保证不同数据分布都能明显缩小；用 `bytes_before` / `bytes_after` 看选定范围的 segment 字节数，
 另用整个目录的文件大小求和对比 `wal`、`meta` 和未选中的内容。
+
+对已经归并的大段，可单独使用 `repack --high-compression`。该选项以 Brotli quality 6 重新压缩已有的
+Brotli 时间戳和值载荷，逐个载荷保留体积更小的版本。原始载荷继续使用原来的解码路径，输出仍是 v4 段。
+高压缩增加离线归并的 CPU 时间。上线前可用典型时间窗口验证查询延迟，并用 `bytes_before` 和
+`bytes_after` 核对实际收益。
+
+```powershell
+.\miniinfluxctl.exe repack --data "D:\MiniInflux\data" --output "D:\MiniInflux\data-dense" --db ofm_tsdb --high-compression
+```
