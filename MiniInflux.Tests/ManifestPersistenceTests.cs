@@ -22,12 +22,12 @@ public class ManifestPersistenceTests : IDisposable
             Directory.Delete(_testDir, true);
     }
 
-    private static Point PointFor(string host, double value) => new()
+    private static Point PointFor(string host, double value, long timestamp = 1_000_000_000) => new()
     {
         Measurement = "cpu",
         Tags = new Dictionary<string, string> { ["host"] = host },
         Fields = new Dictionary<string, FieldValue> { ["value"] = FieldValue.FromDouble(value) },
-        TimestampNs = 1_000_000_000
+        TimestampNs = timestamp
     };
 
     [Fact]
@@ -77,6 +77,45 @@ public class ManifestPersistenceTests : IDisposable
         Assert.Null(result.Results[0].Error);
         var values = result.Results[0].Series![0].Values;
         Assert.Equal(50, values.Count);
+    }
+
+    [Fact]
+    public void Recover_MultipleFootersAndUnregisteredSegment_AreQueryableImmediately()
+    {
+        var data = Path.Combine(_testDir, "cold");
+        var manifest = new Manifest(data);
+        manifest.EnsureDatabase("plant");
+        manifest.EnsureRp("plant", "autogen");
+
+        for (int shardId = 1; shardId <= 2; shardId++)
+        {
+            int start = shardId * 1000;
+            var dir = Path.Combine(data, "db", "plant", "autogen", "shards", shardId.ToString("D6"));
+            Directory.CreateDirectory(dir);
+            var name = $"l2-{shardId}-historical.seg";
+            var point = PointFor("设备A", shardId, start + 1);
+            if (shardId == 2) point.Fields["pressure"] = FieldValue.FromInteger(42);
+            SegmentWriter.WriteSegment(Path.Combine(dir, name), [point]);
+            manifest.AddShardGroup("plant", "autogen", new ShardGroupInfo
+            {
+                Id = shardId, StartTimeNs = start, EndTimeNs = start + 1000,
+                SegmentFiles = shardId == 1 ? [name] : [] // crash before publication to manifest
+            });
+        }
+        manifest.Save();
+
+        using var reopened = new TsdbEngine(data, rpCheckIntervalMs: 0, flushIntervalMs: 0, compactionIntervalMs: 0);
+        var recovered = reopened.Recover();
+        Assert.Equal(2, recovered.SegmentsScanned);
+        Assert.Equal(2, recovered.FooterSegments);
+        Assert.Equal(0, recovered.SegmentsCorrupted);
+        Assert.Single(reopened.ListSeries("plant", "cpu"));
+        Assert.Equal(1, reopened.GetTagValueCardinality("plant", "cpu", "host"));
+        Assert.Equal(FieldKind.Integer, reopened.Schema.GetFieldType("plant", "cpu", "pressure"));
+        var pointRead = Assert.Single(reopened.ReadAllPoints("plant", "autogen", "cpu", 2000, 2999));
+        Assert.Equal(42, pointRead.Fields["pressure"].Integer);
+        Assert.Equal("设备A", pointRead.Tags["host"]);
+        Assert.Single(reopened.Meta.GetShards("plant", "autogen").Single(shard => shard.Id == 2).SegmentFiles);
     }
 
     [Fact]

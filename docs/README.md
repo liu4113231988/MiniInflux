@@ -642,6 +642,14 @@ dotnet test .\MiniInflux.Tests\MiniInflux.Tests.csproj -nologo --no-restore
 
 - 完整压测记录已拆分到 [benchmark.md](benchmark.md)。
 
+### 大数据目录启动
+
+服务在接收请求前先回放 WAL、读取 v4 文件尾部的列元数据并重建去重后的 series、标签和字段索引，
+不扫描 v4 历史测点正文。归并、保留策略清理和定时刷新在恢复后启动。启动日志
+`Storage recovered: WAL …; segments …` 分别报告 WAL 回放和 segment 恢复用时、文件数与可直接读取的 footer 数。
+旧格式缺少 footer 时仍会完整验证文件并以有界内存读取。查询首次访问某个 segment 时继续验证正文 CRC32C，
+支持的 x64/ARM64 CPU 会使用硬件加速；文件格式、数据和校验值保持兼容，不需要重新导入。
+
 ### 离线归并已导入的 MiniInflux 数据
 
 先停止对源目录写入的 MiniInflux 服务。对已经完成导入的完整数据目录运行：
