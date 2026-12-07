@@ -74,6 +74,17 @@ with tempfile.TemporaryDirectory() as temp:
         assert "influxdb-portable" in help_result.stdout, help_result
         subprocess.run([str(cli), "validate", "data-dir", "--data", str(root / "data")],
                        cwd=root, check=True, timeout=15)
+        repack_help = subprocess.run([str(cli), "repack", "--help"], cwd=root,
+                                     capture_output=True, text=True, check=True, timeout=15)
+        assert "--output" in repack_help.stdout and "--reencode" in repack_help.stdout, repack_help
+        repack = subprocess.run([str(cli), "repack", "--data", str(root / "data"),
+                                 "--output", str(root / "repacked"), "--db", "smoke",
+                                 "--target-mib", "256", "--reencode", "--format", "json"],
+                                cwd=root, capture_output=True, text=True, check=True, timeout=30)
+        assert json.loads(repack.stdout)["Reencode"] is True, repack
+        subprocess.run([str(cli), "validate", "data-dir", "--data", str(root / "repacked")],
+                       cwd=root, check=True, timeout=15)
+
     except Exception:
         if log.exists():
             print(log.read_text(encoding="utf-8", errors="replace"))
