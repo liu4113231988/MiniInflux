@@ -651,6 +651,10 @@ dotnet test .\MiniInflux.Tests\MiniInflux.Tests.csproj -nologo --no-restore
 .\miniinfluxctl.exe validate data-dir --data "D:\MiniInflux\data-repacked"
 ```
 
+`--data` 填服务启动日志 `MiniInflux started with data dir …` 中的绝对路径，而不是程序安装目录、
+单个数据库目录或 InfluxDB 备份目录。该路径下应有 `meta/manifest.json`；若主清单丢失或损坏，
+可使用同目录的可读 `manifest.json.bak`，仅在输出副本中恢复主清单，不修改源目录。
+
 不需要 InfluxDB、原备份或 `influx_inspect`。不原地覆盖；`--output` 必须是尚不存在的独立路径。
 `--db` 和 `--rp` 仅限制归并范围，未选中的数据库、保留策略仍完整复制到输出。
 输出所在卷要有足够空间容纳整库副本和正在归并的最大分片输出。命令会报告归并前后的文件数和字节数。

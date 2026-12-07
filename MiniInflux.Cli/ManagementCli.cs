@@ -822,12 +822,20 @@ public static class ManagementCli
                     if (Path.Exists(part) && File.GetAttributes(part).HasFlag(FileAttributes.ReparsePoint))
                         throw new ArgumentException($"junctions and symbolic links are not supported: {part}");
 
+            try
+            {
+                if (!File.GetAttributes(source).HasFlag(FileAttributes.Directory))
+                    throw new ArgumentException($"--data is a file, not a MiniInflux data directory: '{source}'");
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                throw new ArgumentException($"--data directory not found: '{source}'. Use the server's actual data directory (the parent of meta and db).", ex);
+            }
             using var sourceLock = DataDirectoryLock.Acquire(source);
             // Reject a pending restore on either side; never consume recovery state here.
             if (new[] { source, target }.Any(p => Path.Exists(p + ".restore-pending") || Path.Exists(p + ".restore-previous")))
                 throw new ArgumentException("complete or resolve the pending restore before repacking");
-            if (!Directory.Exists(source) || !File.Exists(Path.Combine(source, "meta", "manifest.json")) || !Manifest.CanLoad(source))
-                throw new ArgumentException("--data must be an existing MiniInflux data directory with a readable manifest");
+            Manifest.ValidateExistingCatalogReadOnly(source);
             if (Path.Exists(target)) throw new ArgumentException("--output must not already exist");
             using var targetLock = DataDirectoryLock.Acquire(target);
             if (Path.Exists(target)) throw new ArgumentException("--output must not already exist");

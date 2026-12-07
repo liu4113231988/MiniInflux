@@ -77,11 +77,24 @@ with tempfile.TemporaryDirectory() as temp:
         repack_help = subprocess.run([str(cli), "repack", "--help"], cwd=root,
                                      capture_output=True, text=True, check=True, timeout=15)
         assert "--output" in repack_help.stdout and "--reencode" in repack_help.stdout, repack_help
+        missing = root / "missing-parent" / "data"
+        wrong_path = subprocess.run([str(cli), "repack", "--data", str(missing),
+                                     "--output", str(root / "repacked")],
+                                    cwd=root, capture_output=True, text=True, timeout=15)
+        assert wrong_path.returncode == 2 and str(missing) in wrong_path.stderr, wrong_path
+        assert not missing.parent.exists()
+
+        manifest = root / "data" / "meta" / "manifest.json"
+        backup_bytes = manifest.with_suffix(".json.bak").read_bytes()
+        manifest.unlink()
         repack = subprocess.run([str(cli), "repack", "--data", str(root / "data"),
                                  "--output", str(root / "repacked"), "--db", "smoke",
                                  "--target-mib", "256", "--reencode", "--format", "json"],
                                 cwd=root, capture_output=True, text=True, check=True, timeout=30)
         assert json.loads(repack.stdout)["Reencode"] is True, repack
+        assert not manifest.exists()
+        assert manifest.with_suffix(".json.bak").read_bytes() == backup_bytes
+        assert (root / "repacked" / "meta" / "manifest.json").is_file()
         subprocess.run([str(cli), "validate", "data-dir", "--data", str(root / "repacked")],
                        cwd=root, check=True, timeout=15)
 
