@@ -49,6 +49,7 @@ public sealed class QueryExecutionReport
     public bool UsedSeriesIndexPushdown { get; set; }
     public bool UsedStreamingRawSelect { get; set; }
     public bool UsedStreamingAggregate { get; set; }
+    public bool UsedProjectedColumnScan { get; set; }
     public bool UsedLastValueCache { get; set; }
     public int SegmentMetadataFooterHits { get; set; }
     public int SegmentMetadataFullReads { get; set; }
@@ -301,7 +302,7 @@ public sealed class QueryExecutor
         };
     }
 
-    public QueryExecutionOutcome ExecuteWithReport(TsdbEngine e, string? db, string q, CancellationToken cancellationToken = default, IReadOnlyDictionary<string, System.Text.Json.JsonElement>? queryParams = null)
+    public QueryExecutionOutcome ExecuteWithReport(TsdbEngine e, string? db, string q, CancellationToken cancellationToken = default, IReadOnlyDictionary<string, System.Text.Json.JsonElement>? queryParams = null, bool preserveEpochNanoseconds = false)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var report = new QueryExecutionReport();
@@ -322,13 +323,13 @@ public sealed class QueryExecutor
             if (CanStreamRawSelectResponse(e, db, parsed))
             {
                 response = ExecuteStreamingRawSelectResponse(e, db, parsed, report, token);
-                FormatTimeColumns(response.Results[0].Series);
+                if (!preserveEpochNanoseconds) FormatTimeColumns(response.Results[0].Series);
             }
             else
             {
                 response = new QueryResponse
                 {
-                    Results = [new QueryResult { StatementId = 0, Series = Run(e, db, parsed, token, report) }]
+                    Results = [new QueryResult { StatementId = 0, Series = Run(e, db, parsed, token, report, formatTimeColumns: !preserveEpochNanoseconds) }]
                 };
             }
             report.RowsReturned = CountRows(response);
@@ -553,7 +554,7 @@ public sealed class QueryExecutor
             yield return RawChunk(resultMeasurement, cols, chunkRows);
     }
 
-    List<QuerySeries>? Run(TsdbEngine e, string? db, ParsedQuery q, CancellationToken cancellationToken, QueryExecutionReport report, int depth = 0)
+    List<QuerySeries>? Run(TsdbEngine e, string? db, ParsedQuery q, CancellationToken cancellationToken, QueryExecutionReport report, int depth = 0, bool formatTimeColumns = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
         return q.Kind switch
@@ -580,7 +581,9 @@ public sealed class QueryExecutor
             QueryKind.DropSeries => DropSeriesResult(e, db, q),
             QueryKind.DropShard => DropShard(e, q),
             QueryKind.Delete => DeleteResult(e, db, q),
-            QueryKind.Select => FormatTimeColumns(Select(e, db, q, cancellationToken, report, depth)),
+            QueryKind.Select => formatTimeColumns
+                ? FormatTimeColumns(Select(e, db, q, cancellationToken, report, depth))
+                : Select(e, db, q, cancellationToken, report, depth),
             QueryKind.Explain => ExplainQuery(e, db, q, cancellationToken, report),
             QueryKind.ShowQueries => ShowQueries(),
             QueryKind.KillQuery => KillQueryResult(q),
@@ -1131,6 +1134,10 @@ public sealed class QueryExecutor
                 return streamedAggregate;
             }
 
+            var projectedRaw = TryReadProjectedRaw(e, sourceDb, sourceRp, q, seriesFilter, cancellationToken, report, resultMeasurement);
+            if (projectedRaw != null)
+                return projectedRaw;
+
             var rawFieldResult = TryReadRawFieldDescending(e, sourceDb, sourceRp, q, requestedFields, seriesFilter, _maxResponseRows, cancellationToken, report, resultMeasurement);
             if (rawFieldResult != null)
                 return rawFieldResult;
@@ -1324,6 +1331,64 @@ public sealed class QueryExecutor
             return SelectIntoResult(e, sourceDb, q, rawResult, report);
         }
         return rawResult;
+    }
+
+    List<QuerySeries>? TryReadProjectedRaw(TsdbEngine e, string db, string rp, ParsedQuery q,
+        HashSet<string>? seriesFilter, CancellationToken ct, QueryExecutionReport report, string measurement)
+    {
+        // Preserve the existing LIMIT and descending plans. This targets a full,
+        // ascending single-series history query (common when exporting trends).
+        if (!CanStreamRawSelect(q) || q.Limit.HasValue || q.FieldFilters.Count != 0
+            || seriesFilter?.Count != 1 || q.Select.Count != 1 || q.Select[0].Field == "*")
+            return null;
+        var field = q.Select[0].Field;
+        var tags = ParseTagsCanonical(seriesFilter.First());
+        if (tags.ContainsKey(field) || !PassesTagFilters(tags, q)) return null;
+        var columns = e.TryReadDisjointFieldColumns(db, rp, q.Measurement!, field,
+            q.MinTimeNs, q.MaxTimeNs, seriesFilter, ct);
+        if (columns == null || columns.Count == 0) return null;
+
+        var tagKeys = tags.Keys.Order().ToList();
+        var names = new List<string> { "time" };
+        names.AddRange(tagKeys);
+        names.Add(q.Select[0].Alias);
+        var rows = new List<List<object?>>();
+        var offset = Math.Max(0, q.Offset ?? 0);
+        var limit = EffectiveRowLimit(q);
+        var scanned = 0;
+        long resultBytes = EstimateRawSeriesShellBytes(measurement, names);
+        var inputBytes = columns.Sum(c => 96L * c.Timestamps.Count + 256);
+        foreach (var column in columns)
+        {
+            for (var i = 0; i < column.Timestamps.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var ts = column.Timestamps[i];
+                if (q.MinTimeNs.HasValue && ts < q.MinTimeNs.Value) continue;
+                if (q.MaxTimeNs.HasValue && ts > q.MaxTimeNs.Value) break;
+                EnsureQueryPointLimit(++scanned);
+                if (scanned <= offset || (limit.HasValue && rows.Count >= limit.Value)) continue;
+                var row = new List<object?>(names.Count) { ts };
+                foreach (var tag in tagKeys) row.Add(tags[tag]);
+                row.Add(column.Values[i].ToObject());
+                rows.Add(row);
+                resultBytes += 32 + EstimateRowBytes(row);
+                EnsureQueryMemoryLimit(inputBytes + resultBytes);
+            }
+        }
+        if (rows.Count == 0) return null;
+        report.UsedStreamingRawSelect = true;
+        report.UsedProjectedColumnScan = true;
+        report.SegmentColumnsRead += columns.Count;
+        report.ScannedPoints += scanned;
+        report.EstimatedInputBytes = inputBytes;
+        report.EstimatedResultBytes = resultBytes;
+        report.PeakEstimatedMemoryBytes = Math.Max(report.PeakEstimatedMemoryBytes, inputBytes + resultBytes);
+        return ApplySeriesWindow([new QuerySeries
+        {
+            Name = measurement, Columns = names, Values = rows,
+            TagColumns = new HashSet<string>(tagKeys, StringComparer.Ordinal)
+        }], q.SeriesOffset, q.SeriesLimit);
     }
 
     List<QuerySeries>? TryReadRawFieldDescending(TsdbEngine e, string sourceDb, string sourceRp, ParsedQuery q,
@@ -1564,36 +1629,130 @@ public sealed class QueryExecutor
 
         var groups = new Dictionary<(string TagKey, long? BucketTime), StreamingAggregateGroup>();
         var scanned = 0;
-        foreach (var point in e.EnumeratePoints(db, rp, q.Measurement, q.MinTimeNs, q.MaxTimeNs, requestedFields, seriesFilter, q.FieldFilters, cancellationToken))
+        var projected = q.FieldFilters.Count == 0 && items.All(i => i.Field == items[0].Field && i.Field != "*")
+            && !string.IsNullOrWhiteSpace(q.Measurement)
+            ? e.TryReadDisjointFieldColumns(db, rp, q.Measurement, items[0].Field,
+                q.MinTimeNs, q.MaxTimeNs, seriesFilter, cancellationToken)
+            : null;
+        if (projected != null && projected.Count != 0)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            scanned++;
-            if (!countStar)
-                EnsureQueryPointLimit(scanned);
-            report.ScannedPoints = scanned;
-            report.EstimatedInputBytes += EstimatePointBytes(point);
-            if (!PassesTagFilters(point, q) || !MatchesFieldFilters(point, q.FieldFilters))
-                continue;
-
-            var tagKey = BuildGroupByTagKey(point.Tags, q.GroupByTags, q.GroupByAllTags);
-            long? bucketTime = q.GroupByNs.HasValue
-                ? BucketTime(point.TimestampNs, q.GroupByNs.Value, q.GroupByOffsetNs ?? 0)
-                : null;
-            var key = (tagKey, bucketTime);
-            if (!groups.TryGetValue(key, out var group))
+            // A field-only column scan avoids allocating a Point and dictionaries
+            // per sample. Retain chronological summation order inside every group,
+            // even when several series contribute to the same time bucket.
+            var tagKeys = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var column in projected)
             {
-                group = new StreamingAggregateGroup(items.Count);
-                groups[key] = group;
+                if (tagKeys.ContainsKey(column.TagsCanonical)) continue;
+                var tags = ParseTagsCanonical(column.TagsCanonical);
+                if (!PassesTagFilters(tags, q)) { projected = null; break; }
+                tagKeys[column.TagsCanonical] = BuildGroupByTagKey(tags, q.GroupByTags, q.GroupByAllTags);
             }
-            group.MaxTime = Math.Max(group.MaxTime, point.TimestampNs);
-
-            for (var i = 0; i < items.Count; i++)
+            if (projected != null)
             {
-                if (items[i].Field == "*")
-                    group.States[i].AddCount();
-                else if (point.Fields.TryGetValue(items[i].Field, out var value) && value.AsDouble() is { } number)
-                    group.States[i].Add(number);
+                var inputBytes = projected.Sum(c => 96L * c.Timestamps.Count + 256);
+                var stateBytes = 0L;
+                foreach (var partition in projected.GroupBy(c => tagKeys[c.TagsCanonical], StringComparer.Ordinal))
+                {
+                    var lastBucket = (long?)null;
+                    StreamingAggregateGroup? current = null;
+                    void Add(long ts, FieldValue value)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        EnsureQueryPointLimit(++scanned);
+                        var bucket = q.GroupByNs.HasValue ? BucketTime(ts, q.GroupByNs.Value, q.GroupByOffsetNs ?? 0) : (long?)null;
+                        if (current == null || bucket != lastBucket)
+                        {
+                            if (!groups.TryGetValue((partition.Key, bucket), out current))
+                            {
+                                groups[(partition.Key, bucket)] = current = new StreamingAggregateGroup(items.Count);
+                                stateBytes += 160 + 64L * items.Count;
+                                EnsureQueryMemoryLimit(inputBytes + stateBytes);
+                            }
+                            lastBucket = bucket;
+                        }
+                        current.MaxTime = Math.Max(current.MaxTime, ts);
+                        if (value.AsDouble() is { } number)
+                            foreach (var state in current.States) state.Add(number);
+                    }
+
+                    var cols = partition.ToList();
+                    if (cols.All(c => c.TagsCanonical == cols[0].TagsCanonical))
+                    {
+                        foreach (var column in cols)
+                            for (var i = 0; i < column.Timestamps.Count; i++)
+                            {
+                                var ts = column.Timestamps[i];
+                                if (q.MinTimeNs.HasValue && ts < q.MinTimeNs.Value) continue;
+                                if (q.MaxTimeNs.HasValue && ts > q.MaxTimeNs.Value) break;
+                                Add(ts, column.Values[i]);
+                            }
+                    }
+                    else
+                    {
+                        // Only shared groups need a k-way merge. Column order is
+                        // canonical series then time, providing deterministic ties.
+                        var heap = new PriorityQueue<(int Col, int Row), (long Ts, int Col)>();
+                        void Push(int col, int row)
+                        {
+                            var ts = cols[col].Timestamps;
+                            while (row < ts.Count && q.MinTimeNs.HasValue && ts[row] < q.MinTimeNs.Value) row++;
+                            if (row < ts.Count && (!q.MaxTimeNs.HasValue || ts[row] <= q.MaxTimeNs.Value))
+                                heap.Enqueue((col, row), (ts[row], col));
+                        }
+                        for (var i = 0; i < cols.Count; i++) Push(i, 0);
+                        while (heap.TryDequeue(out var next, out var priority))
+                        {
+                            Add(priority.Ts, cols[next.Col].Values[next.Row]);
+                            Push(next.Col, next.Row + 1);
+                        }
+                    }
+                }
+                report.ScannedPoints += scanned;
+                report.EstimatedInputBytes += inputBytes;
+                report.SegmentColumnsRead += projected.Count;
+                report.UsedProjectedColumnScan = true;
+                report.PeakEstimatedMemoryBytes = Math.Max(report.PeakEstimatedMemoryBytes, inputBytes + stateBytes);
             }
+        }
+        if (projected == null || projected.Count == 0)
+        {
+            var groupKeys = new Dictionary<string, string>(StringComparer.Ordinal);
+            var hasTagFilters = HasTagFilters(q);
+            foreach (var point in e.EnumeratePoints(db, rp, q.Measurement, q.MinTimeNs, q.MaxTimeNs, requestedFields, seriesFilter, q.FieldFilters, cancellationToken))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                scanned++;
+                if (!countStar)
+                    EnsureQueryPointLimit(scanned);
+                report.ScannedPoints = scanned;
+                report.EstimatedInputBytes += EstimatePointBytes(point);
+                if ((hasTagFilters && !PassesTagFilters(point, q)) || !MatchesFieldFilters(point, q.FieldFilters))
+                    continue;
+
+                var canonical = point.TagsCanonical ?? ToCanonicalTagKey(point.Tags);
+                if (!groupKeys.TryGetValue(canonical, out var tagKey))
+                    groupKeys[canonical] = tagKey = BuildGroupByTagKey(point.Tags, q.GroupByTags, q.GroupByAllTags);
+                long? bucketTime = q.GroupByNs.HasValue
+                    ? BucketTime(point.TimestampNs, q.GroupByNs.Value, q.GroupByOffsetNs ?? 0)
+                    : null;
+                var key = (tagKey, bucketTime);
+                if (!groups.TryGetValue(key, out var group))
+                {
+                    group = new StreamingAggregateGroup(items.Count);
+                    groups[key] = group;
+                    EnsureQueryMemoryLimit(groups.Count * (160L + 64L * items.Count));
+                }
+                group.MaxTime = Math.Max(group.MaxTime, point.TimestampNs);
+
+                for (var i = 0; i < items.Count; i++)
+                {
+                    if (items[i].Field == "*")
+                        group.States[i].AddCount();
+                    else if (point.Fields.TryGetValue(items[i].Field, out var value) && value.AsDouble() is { } number)
+                        group.States[i].Add(number);
+                }
+            }
+
         }
 
         if (groups.Count == 0)
@@ -1637,7 +1796,11 @@ public sealed class QueryExecutor
         EnsureWithinLimit(result.Sum(s => s.Values.Count));
         report.UsedStreamingAggregate = true;
         report.RowsReturned = result.Sum(s => s.Values.Count);
-        report.PeakEstimatedMemoryBytes = Math.Max(report.PeakEstimatedMemoryBytes, EstimateQuerySeriesBytes(result));
+        // Groups and output rows coexist until the result is returned.
+        var resultBytes = EstimateQuerySeriesBytes(result);
+        var stateBytesEstimate = groups.Count * (160L + 64L * items.Count);
+        report.PeakEstimatedMemoryBytes = Math.Max(report.PeakEstimatedMemoryBytes, stateBytesEstimate + resultBytes);
+        EnsureQueryMemoryLimit(report.PeakEstimatedMemoryBytes);
         return result;
     }
 
@@ -4632,6 +4795,7 @@ public sealed class QueryExecutor
         target.UsedSeriesIndexPushdown = source.UsedSeriesIndexPushdown;
         target.UsedStreamingRawSelect = source.UsedStreamingRawSelect;
         target.UsedStreamingAggregate = source.UsedStreamingAggregate;
+        target.UsedProjectedColumnScan = source.UsedProjectedColumnScan;
         target.SegmentMetadataFooterHits = source.SegmentMetadataFooterHits;
         target.SegmentMetadataFullReads = source.SegmentMetadataFullReads;
         target.SegmentColumnsRead = source.SegmentColumnsRead;

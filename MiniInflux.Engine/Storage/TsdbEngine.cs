@@ -1561,6 +1561,150 @@ public class TsdbEngine : IDisposable
             result.Remove(key);
     }
 
+    /// <summary>
+    /// Read one projected field without reconstructing Point objects. Only immutable,
+    /// non-overlapping columns are eligible; buffered writes, tombstones and ambiguous
+    /// block ranges retain the ordinary last-write-wins merge path.
+    /// </summary>
+    internal List<SegmentColumn>? TryReadDisjointFieldColumns(string db, string rp, string measurement,
+        string field, long? min, long? max, HashSet<string>? allowedTags, CancellationToken cancellationToken)
+    {
+        min = ApplyRetentionMin(db, rp, min);
+        using var lease = AcquireSegmentRead(cancellationToken);
+        if (_tombstones.HasTombstones(db)) return null;
+        if (allowedTags?.Count == 0) return [];
+        var key = K(db, rp);
+        var lk = GetLock(key);
+        lk.EnterReadLock();
+        try
+        {
+            // The publication lease prevents a captured buffer generation from being
+            // retired into a segment while the immutable snapshot is read.
+            foreach (var point in BufferedCandidates(key, measurement, allowedTags))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (Match(point, measurement, min, max)) return null;
+            }
+        }
+        finally { lk.ExitReadLock(); }
+
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var ranges = new List<SegmentColumnMeta>();
+        long estimatedBytes = 0;
+        long decodedBytes = 0;
+        // Keep the eager column path bounded, including list capacity and decoder
+        // scratch space. Larger scans continue to use the streaming merge.
+        var budget = _maxQueryMemoryBytes > 0 ? Math.Min(_maxQueryMemoryBytes / 2, 128L << 20) : 128L << 20;
+        try
+        {
+            IEnumerable<(string Path, IReadOnlyList<SegmentColumnMeta> Metas)> Candidates()
+            {
+                if (allowedTags is { Count: <= 32 } && _segmentMetadataIndexReady.ContainsKey(key))
+                {
+                    foreach (var tags in allowedTags)
+                        if (_segmentMetadataBySeries.TryGetValue((key, measurement, tags), out var indexed))
+                            foreach (var pair in indexed)
+                                yield return (pair.Key, pair.Value.Metas);
+                    yield break;
+                }
+                foreach (var (path, _) in ListReadableSegments(db, rp, min, max))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    yield return (path, ReadSegmentMetadataCached(path, db, rp).Metas);
+                }
+            }
+
+            foreach (var (path, metas) in Candidates())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var matched = false;
+                foreach (var meta in metas)
+                {
+                    if (meta.Measurement != measurement || meta.Field != field
+                        || (allowedTags != null && !allowedTags.Contains(meta.TagsCanonical))
+                        || (min.HasValue && meta.MaxTime < min.Value)
+                        || (max.HasValue && meta.MinTime > max.Value))
+                        continue;
+                    // Strings have unbounded payload size, and legacy blocks may not
+                    // have complete metadata. Do not use the eager numeric path.
+                    if (meta.Kind == FieldKind.String || meta.Stats == null) return null;
+                    var blockBytes = 96L * meta.PointCount + 256;
+                    if (blockBytes > budget) return null;
+                    decodedBytes += blockBytes;
+                    // Fully covered blocks cannot be trimmed; reject an oversized
+                    // full scan before decoding. Partial windows are charged for
+                    // their actual retained rows after decoding one block at a time.
+                    if ((!min.HasValue || min.Value <= meta.MinTime)
+                        && (!max.HasValue || max.Value >= meta.MaxTime))
+                        estimatedBytes += blockBytes;
+                    if (estimatedBytes > budget) return null;
+                    ranges.Add(meta);
+                    matched = true;
+                }
+                if (matched) paths.Add(path);
+            }
+            ranges.Sort(static (a, b) =>
+            {
+                var c = string.CompareOrdinal(a.TagsCanonical, b.TagsCanonical);
+                return c != 0 ? c : a.MinTime.CompareTo(b.MinTime);
+            });
+            for (var i = 1; i < ranges.Count; i++)
+                if (ranges[i].TagsCanonical == ranges[i - 1].TagsCanonical
+                    && ranges[i].MinTime <= ranges[i - 1].MaxTime)
+                    return null;
+
+            var fields = new HashSet<string>(StringComparer.Ordinal) { field };
+            var columns = new List<SegmentColumn>(ranges.Count);
+            long retainedBytes = 0;
+            foreach (var path in paths)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                IEnumerable<SegmentColumn> read = allowedTags is { Count: <= 32 } && decodedBytes <= budget
+                    ? ReadSegmentColumns(db, rp, path, fields, measurement, min, max, allowedTags)
+                    : SegmentReader.EnumerateSegmentColumnsSequential(path, fields, measurement, min, max, allowedTags);
+                foreach (var column in read)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (column.Kind == FieldKind.String || column.Timestamps.Count != column.Values.Count)
+                        return null;
+                    // Confirm actual ordering before relying on binary search or
+                    // using the disjoint fast path. Never mutate a cached column.
+                    for (var i = 1; i < column.Timestamps.Count; i++)
+                        if (column.Timestamps[i] <= column.Timestamps[i - 1]) return null;
+                    var first = min.HasValue ? column.Timestamps.BinarySearch(min.Value) : 0;
+                    if (first < 0) first = ~first;
+                    var last = max.HasValue ? column.Timestamps.BinarySearch(max.Value) : column.Timestamps.Count - 1;
+                    if (last < 0) last = ~last - 1;
+                    var count = last - first + 1;
+                    if (count <= 0) continue;
+                    retainedBytes += 96L * count + 256;
+                    if (retainedBytes > budget) return null;
+                    columns.Add(count == column.Timestamps.Count ? column : column with
+                    {
+                        MinTime = column.Timestamps[first], MaxTime = column.Timestamps[last],
+                        Timestamps = column.Timestamps.GetRange(first, count),
+                        Values = column.Values.GetRange(first, count)
+                    });
+                }
+            }
+            columns.Sort(static (a, b) =>
+            {
+                var c = string.CompareOrdinal(a.TagsCanonical, b.TagsCanonical);
+                return c != 0 ? c : a.MinTime.CompareTo(b.MinTime);
+            });
+            for (var i = 1; i < columns.Count; i++)
+                if (columns[i].TagsCanonical == columns[i - 1].TagsCanonical
+                    && columns[i].MinTime <= columns[i - 1].MaxTime)
+                    return null;
+            // Deletes are not excluded by the publication lease. If a delete
+            // arrived during decoding, discard the speculative result and let
+            // the normal tombstone-aware reader handle it.
+            return _tombstones.HasTombstones(db) ? null : columns;
+        }
+        catch (InvalidDataException) { return null; }
+        catch (FileNotFoundException) { return null; }
+    }
+
     public IEnumerable<Point> EnumeratePoints(string db, string rp, string? meas, long? min, long? max,
         HashSet<string>? requestedFields = null, HashSet<string>? allowedTagsCanonical = null, List<FieldFilter>? fieldFilters = null,
         CancellationToken cancellationToken = default)

@@ -306,7 +306,15 @@ public static class SegmentReader
     {
         var indexed = ReadIndexedColumns(path, requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical);
         if (indexed != null) return indexed;
-        var result = new List<SegmentColumn>();
+        return EnumerateSegmentColumnsSequential(path, requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical).ToList();
+    }
+
+    // Broad projected time windows consume one decoded block at a time. Keep
+    // selective reads on the indexed random-access route.
+    internal static IEnumerable<SegmentColumn> EnumerateSegmentColumnsSequential(string path,
+        HashSet<string>? requestedFields, string? measurement, long? minTimeNs, long? maxTimeNs,
+        HashSet<string>? allowedTagsCanonical)
+    {
         using var ms = OpenSegmentForSequentialRead(path, out var dataLength, out var fileLength);
         using var br = new BinaryReader(ms, Encoding.UTF8);
         if (br.ReadUInt32() != Magic) throw new InvalidDataException("invalid segment magic");
@@ -330,9 +338,8 @@ public static class SegmentReader
                 continue;
             }
 
-            result.Add(ReadColumnBody(br, ms, version, path, fileLength, i, m, tags, f, k, min, max));
+            yield return ReadColumnBody(br, ms, version, path, fileLength, i, m, tags, f, k, min, max);
         }
-        return result;
     }
 
     /// <summary>

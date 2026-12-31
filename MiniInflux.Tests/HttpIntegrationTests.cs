@@ -34,6 +34,29 @@ public sealed class HttpIntegrationTests : IClassFixture<MiniInfluxAppFactory>
         Assert.Contains("1.5", body);
     }
 
+    [Theory]
+    [InlineData("ns", 1234567890123456789L)]
+    [InlineData("u", 1234567890123456L)]
+    [InlineData("ms", 1234567890123L)]
+    [InlineData("s", 1234567890L)]
+    public async Task EpochQuery_ReturnsExactNumericTime(string epoch, long expected)
+    {
+        using var client = _factory.CreateClient();
+        var db = "epoch_" + epoch;
+        using var write = new StringContent("cpu,host=a value=1.5 1234567890123456789", Encoding.UTF8);
+        using var wr = await client.PostAsync($"/write?db={db}&precision=ns", write);
+        Assert.Equal(HttpStatusCode.NoContent, wr.StatusCode);
+        const string sql = "SELECT value FROM cpu WHERE host='a'";
+        using var response = await client.GetAsync($"/query?db={db}&epoch={epoch}&q=" + Uri.EscapeDataString(sql));
+        using var data = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var time = data.RootElement.GetProperty("results")[0].GetProperty("series")[0].GetProperty("values")[0][0];
+        Assert.Equal(expected, time.GetInt64());
+        using var formatted = await client.GetAsync($"/query?db={db}&q=" + Uri.EscapeDataString(sql));
+        using var formattedData = JsonDocument.Parse(await formatted.Content.ReadAsStringAsync());
+        Assert.Equal("2009-02-13T23:31:30.123456789Z", formattedData.RootElement.GetProperty("results")[0]
+            .GetProperty("series")[0].GetProperty("values")[0][0].GetString());
+    }
+
     [Fact]
     public async Task Write_WithChunkedBody_IsAccepted()
     {

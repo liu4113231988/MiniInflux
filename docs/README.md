@@ -222,7 +222,7 @@ miniinfluxctl import influxdb-portable --path /backups/plant \
 - `GROUP BY` 支持 `time`、`tag`、`time+tag`、`GROUP BY *`、`fill`、`SLIMIT/SOFFSET`、`top/bottom/sample` 等常用组合。
 - `SELECT INTO` 支持将查询结果写回目标 measurement，并保留纳秒级时间戳。
 - Continuous Query 支持基础调度、`RESAMPLE EVERY/FOR`、最近 bucket 受控重算，以及按 CQ 维度导出运行指标。
-- 查询执行路径支持聚合下推、字段范围 predicate skip、regex tag 候选预筛选，以及 segment 内按 `measurement/tag/time` 的列级解压前跳过。
+- 查询执行路径支持聚合下推、字段范围 predicate skip、regex tag 候选预筛选，以及 segment 内按 `measurement/tag/time` 的列级解压前跳过。 对符合条件的无重叠数字单字段历史数据，支持直接列投影与时间桶聚合；数值 epoch JSON 不重复格式化时间戳。
 - 写入不存在的数据库时，会自动创建数据库和默认 RP `autogen`，对齐 InfluxDB 1.x 常见使用方式。
 
 ## 配置

@@ -385,3 +385,31 @@ InfluxDB `_series` 使用稀疏文件，不能用逻辑长度 98 MB 误作实际
 | 2000 Series 时间窗口 COUNT | 14.48 / 23.66 | 13.99 / 31.95 |
 
 这轮高压缩相对单独短块重编码额外节约 6.36%，但全 Series 原始读 p95 由 86.53 到 126.49ms，故建议默认采用平衡的 `--reencode`；`--high-compression` 保持显式离线选项，必须按典型负载评估，不默认施加在热写入上。
+
+
+## 2026-12-31 查询优先：原始读取与时间分组
+
+本轮基线为 main `2b9b230`，不再提高文件压缩率，不改变 v4 格式、归并、WAL 或写入确认语义。使用同一份 1.0002 GiB Line Protocol 输入（2000 个 Series，12,941,500 点，输入 SHA-256 同上），MiniInflux/InfluxDB 1.12.4 分别重新导入、排空并停止。MiniInflux 落盘 3 个段、实际占用 40,574,976 B；InfluxDB 2 个 TSM、64,675,840 B。对 MiniInflux 同一源数据目录的独立副本使用基线/候选/候选/基线（ABBA）交替启动，随后测试官方 InfluxDB。各进程每项 3 次预热 + 7 次测量，表中 MiniInflux 每项合并 14 次，InfluxDB 7 次。仅统计本机 HTTP 请求和响应读取，未计生成数据、JSON 验证或源文件复制；非 OS 冷缓存、多并发或真实 21.2 GB 现场测试。源段/TSM 的 SHA-256 校验全部通过。
+
+| 查询（ms） | 基线 p50 / p95 | 候选 p50 / p95 | InfluxDB 1.12.4 p50 / p95 |
+|---|---:|---:|---:|
+| 单 Series 全量原始 6324 行 | 124.07 / 194.00 | 6.75 / 18.09 | 6.83 / 10.04 |
+| 单 Series 20 行范围 | 1.89 / 14.49 | 0.80 / 1.15 | 0.45 / 0.50 |
+| 单 Series，15min 时间桶，五种聚合 | 25.53 / 36.75 | 6.20 / 27.48 | 10.51 / 12.62 |
+| 16 Series，60min 时间桶+sensor，五种聚合 | 184.93 / 323.90 | 45.99 / 100.80 | 128.74 / 212.26 |
+| 2000 Series，20min 窗口，5min 时间桶 | 385.56 / 711.69 | 360.35 / 409.30 | 97.63 / 116.18 |
+| 2000 Series，20min 窗口，5min 时间桶+station | 356.50 / 423.91 | 341.68 / 431.04 | 119.06 / 145.55 |
+
+所有原始行时间戳和值、五种聚合（COUNT/SUM/MEAN/MIN/MAX）的时间桶与分组、计数和浮点容差均与确定性源数据逐项核对。单 Series 原始读取中位数减少 94.6%，约为 InfluxDB 水平；单 Series/16 Series 聚合中位数分别减少 75.7%/75.1%。全测点聚合仍受宽范围块解码限制，station 分组 p95 小幅上升（1.7%），不宣称所有尾延迟降低。宽查询仍约 3 倍于 InfluxDB，下一轮优先对比更短的时间块、范围聚合摘要和可配置解码缓存的实际空间/内存/读写代价，不提高压缩等级。
+
+实现：非重叠、无匹配写缓冲、无 tombstone 的数字单字段列直接读取；部分时间窗每次解码一个列块并二分裁剪，不为每个点重新创建 Point/字段字典；同组不同 Series 仍按时间、canonical tag 顺序合并，保持浮点加总顺序；有限制的高内存路径回退到原合并，字符串、重叠、删除及补写亦回退。JSON epoch 请求跳过 RFC3339 格式化再解析的往返，默认 RFC3339、CSV、debug 和内部子查询行为不变。新增 5 项定向列读取/聚合语义测试及 4 项 HTTP epoch 测试（全量 653 项通过）。本地托管 Release 构建通过；Native AOT 由 CI 继续验证。
+
+复现：先两次运行 `scripts/industrial-storage-bench.py --keep` 生成各自的隔离 fixture，提供旧版和新版 Release DLL、官方 influxd、dotnet 与实际磁盘目录，再运行：
+
+```bash
+python scripts/industrial-query-bench.py --baseline /path/to/base/MiniInflux.dll \
+  --candidate /path/to/new/MiniInflux.dll --influx /path/to/influxd \
+  --dotnet /path/to/dotnet --mini-fixture /path/to/industrial-bench-mini \
+  --influx-fixture /path/to/industrial-bench-influx --work-root /path/to/bench \
+  --output /path/to/query-results.json
+```

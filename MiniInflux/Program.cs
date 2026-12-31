@@ -479,7 +479,10 @@ app.MapMethods("/query", ["GET", "POST"], async (HttpRequest request, QueryExecu
         }
     }
 
-    var outcome = executor.ExecuteWithReport(tsdbEngine, db, q, request.HttpContext.RequestAborted, queryParams);
+    // Numeric-epoch JSON can serialize nanoseconds directly instead of
+    // formatting and immediately reparsing RFC3339.
+    var outcome = executor.ExecuteWithReport(tsdbEngine, db, q, request.HttpContext.RequestAborted, queryParams,
+        preserveEpochNanoseconds: !debug && !isCsv && ParseEpochDivisor(epoch) > 0);
     metrics.RecordQuery(outcome.Report);
     LogQueryOutcome(runtimeLogger, db, outcome.Report, outcome.Response.Results.FirstOrDefault()?.Error);
     if (debug)
@@ -562,7 +565,8 @@ app.MapPost("/api/v3/query_influxql", async (HttpRequest request, QueryExecutor 
 
     if (options.Data.QueryLogEnabled)
         runtimeLogger.LogInformation("v3 query db={Db} text={Query}", db, q);
-    var outcome = executor.ExecuteWithReport(tsdbEngine, db, q, request.HttpContext.RequestAborted, queryParams);
+    var outcome = executor.ExecuteWithReport(tsdbEngine, db, q, request.HttpContext.RequestAborted, queryParams,
+        preserveEpochNanoseconds: !isCsvFormat && ParseEpochDivisor(epoch) > 0);
     metrics.RecordQuery(outcome.Report);
     LogQueryOutcome(runtimeLogger, db, outcome.Report, outcome.Response.Results.FirstOrDefault()?.Error);
     if (outcome.Report.Error is not null && !outcome.Report.TimedOut && !outcome.Report.Canceled)
@@ -605,7 +609,8 @@ app.MapPost("/admin/api/query", async (HttpRequest request, QueryExecutor execut
         return Results.BadRequest(new ErrorResponse($"statement type '{parsed.Kind}' is not allowed in the admin query console (read-only)"));
 
     var epoch = request.Query["epoch"].ToString();
-    var outcome = executor.ExecuteWithReport(tsdbEngine, db, q, request.HttpContext.RequestAborted);
+    var outcome = executor.ExecuteWithReport(tsdbEngine, db, q, request.HttpContext.RequestAborted,
+        preserveEpochNanoseconds: ParseEpochDivisor(epoch) > 0);
     metrics.RecordQuery(outcome.Report);
     LogQueryOutcome(runtimeLogger, db, outcome.Report, outcome.Response.Results.FirstOrDefault()?.Error);
     return QueryResponseResult(outcome.Response, ParseEpochDivisor(epoch));
