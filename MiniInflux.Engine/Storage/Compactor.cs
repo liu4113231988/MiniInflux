@@ -481,10 +481,10 @@ public sealed class Compactor
         // tombstone version and read filtering; it cannot retire coverage from this output.
         var cleanHistory = allV4 && !hasLegacyTagColumns && outputLevel >= 2 &&
             !retentionCutoffNs.HasValue && !_tombstones.HasTombstones(db) &&
-            _mergedColumnPointBudget == 8192 && groups.Values.All(NonOverlappingBounded);
+            _mergedColumnPointBudget <= 8192 && groups.Values.All(NonOverlappingBounded);
         if (cleanHistory)
         {
-            OfflineShardRepacker.PackCleanHistory(orderedInputs.Select(f => f.Path).ToArray(), writer);
+            OfflineShardRepacker.PackCleanHistory(orderedInputs.Select(f => f.Path).ToArray(), writer, _mergedColumnPointBudget);
             _manifest.UpdateIndexes(db, orderedGroups.Select(g => (g.Meas, g.Tags, ParseTags(g.Tags))));
         }
         else
@@ -501,14 +501,14 @@ public sealed class Compactor
         return finalized;
     }
 
-    private static bool NonOverlappingBounded(List<(int FileIdx, SegmentColumnMeta Meta)> entries)
+    private bool NonOverlappingBounded(List<(int FileIdx, SegmentColumnMeta Meta)> entries)
     {
         long previous = 0;
         bool first = true;
         foreach (var entry in entries.OrderBy(e => e.Meta.MinTime))
         {
             var meta = entry.Meta;
-            if (meta.PointCount <= 0 || meta.PointCount > 8192 || (!first && meta.MinTime <= previous))
+            if (meta.PointCount <= 0 || meta.PointCount > _mergedColumnPointBudget || (!first && meta.MinTime <= previous))
                 return false;
             previous = meta.MaxTime;
             first = false;

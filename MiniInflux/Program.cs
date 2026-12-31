@@ -131,7 +131,8 @@ var engine = new TsdbEngine(
     lastValueCacheMaxEntries: options.Storage.LastValueCacheMaxEntries,
     logger: runtimeLogger,
     walSyncOnWrite: options.Wal.SyncOnWrite,
-    deferMaintenance: true);
+    deferMaintenance: true,
+    compactionBlockPoints: options.Storage.CompactionBlockPoints);
 
 builder.Services.AddSingleton(engine);
 var writeQueue = new WriteQueue(engine, options.Write.QueueCapacity, options.Write.BatchSize,

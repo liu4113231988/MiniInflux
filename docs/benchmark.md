@@ -413,3 +413,59 @@ python scripts/industrial-query-bench.py --baseline /path/to/base/MiniInflux.dll
   --influx-fixture /path/to/industrial-bench-influx --work-root /path/to/bench \
   --output /path/to/query-results.json
 ```
+
+
+### 2026-12-31 高基数聚合：查询优先的历史块粒度
+
+基线 main `f1ff01b`。输入与上节相同：1,073,914,330 字节 LP、2000 Series、12,941,500 点、六种模拟工业信号，SHA-256 `38185687155dad250904b45933986ac1ae87a3d0b7e6200af80c8d20b442f16e`。新生成稳定 MiniInflux 和官方 InfluxDB 1.12.4 数据目录；对同一个停止的 MiniInflux 源副本分别执行 `repack --query-block-points 2048/1024`。不提高压缩等级、不改 v4。用同一个最终候选二进制，顺序为原布局、2048、1024、1024、2048、原布局、InfluxDB；每轮独立数据副本，检查源和运行后副本段文件 SHA-256。每项 3 次预热 + 7 次 HTTP 计时，Mini 各合并 14 次，InfluxDB 7 次。移动窗口为 8 个不同时间谓词，每版两轮 16 个样本；每次校验全量聚合 count/min/max/sum/mean、真实时间桶与原始样本值。没有生产数据、OS 冷缓存或持续多客户端测试。
+
+| 布局 | 实际磁盘分配 bytes | Segment/TSM 数 | 相对 Mini 原布局 |
+|---|---:|---:|---:|
+| original | 41,385,984 | 4 | +0.00% |
+| 2048 | 42,430,464 | 2 | +2.52% |
+| 1024 | 45,776,896 | 2 | +10.61% |
+| influx | 64,675,840 | 2 | +56.27% |
+
+
+| 查询（ms） | 原布局 p50 / p95 | 2048 点 p50 / p95 | 1024 点 p50 / p95 | InfluxDB 1.12.4 p50 / p95 |
+|---|---:|---:|---:|---:|
+| 2000 Series，20min 窗口，5min 时间聚合 | 398.95 / 533.01 | 235.06 / 722.35 | 110.57 / 148.07 | 109.42 / 122.40 |
+| 2000 Series，20min 窗口，5min+station 分组 | 387.66 / 474.44 | 220.11 / 242.49 | 28.69 / 66.39 | 125.78 / 155.02 |
+| 2000 Series，8 个不同移动时间窗 | 396.67 / 485.52 | 205.75 / 264.33 | 30.14 / 59.16 | 96.91 / 109.81 |
+| 单 Series 全量原始 6324 行 | 5.12 / 7.97 | 5.33 / 6.71 | 12.90 / 30.57 | 7.17 / 11.04 |
+| 单 Series 20 行窗口 | 0.83 / 2.15 | 0.75 / 1.32 | 0.89 / 1.44 | 0.54 / 2.23 |
+| 16 Series，60min+sensor 分组 | 14.65 / 26.05 | 12.90 / 16.21 | 15.15 / 44.14 | 84.07 / 95.13 |
+| 单 Series，15min 时间聚合 | 2.77 / 3.66 | 2.51 / 3.33 | 2.78 / 27.17 | 9.88 / 14.54 |
+
+
+1024 点方案相对原布局的固定宽窗口聚合 p50 降低约 72%，站点聚合和移动时间窗分别降低约 93%/92%，其余选择性窄窗口基本保持。全 Series 原始读取 p50 由 5.12 增至 12.90ms（相对增幅明显，但绝对值仍较低），不可声称全部查询获益。2048 点方案更均衡且占用增加较少，但宽窗口收益和尾延迟不如 1024；默认仍为 8192，不强制改变既有库。查询优先模式适合大量测点+窄窗趋势/仪表盘，实际 21.2 GB 数据须使用持续、随机与顺序混合查询对照后选择。1024 输出相比 InfluxDB 实际磁盘分配仍少约 29.2%（仅此模拟数据，不能外推现场）。初次过程内宽聚合原布局 1100–1166ms，1024 点 889–899ms，InfluxDB 121ms；这是首次 HTTP 请求，不是 OS 冷读，冷查询仍有明显差距。
+
+初次试验 1024 的单 Series 窄读取退化到 8.73ms，原因是更密的 footer 使每文件 4 MiB 偏移索引上限被击穿，退回顺序扫描。将每文件上限调整到 12 MiB，保持全局 32 MiB 限额；最终 1024 窄查询恢复至 0.89ms。新增有界升/降序读取一致性修复：块按时间范围筛选，重叠区间以 manifest 写入优先级合并，等于 LIMIT 界限的块仍可贡献同时间字段/Series，迟到缓冲值不遮盖更新的历史时间戳。保留存在删除/重叠时原始合并语义。
+
+
+另作完整写入与排空校验：原配置 8192、新配置 1024 和 InfluxDB 1.12.4 均使用同一输入 SHA-256、单客户端、同步 WAL、每批约 9955 点。停止重启后校验 2000 Series、全库 12,941,500 点、精确原始时间/值、聚合和 LAST。下表是一次独立端到端写入（非多轮因果测量；原始配置最后阶段与短时构建/下载重叠）：
+
+| 指标 | 原配置 | 1024 点在线归并 | InfluxDB 1.12.4 |
+|---|---:|---:|---:|
+| HTTP ACK 点/秒（不含客户端生成） | 221,987 | 211,507 | 256,189 |
+| 生成+写入总秒数 | 77.45 | 80.79 | 71.61 |
+| 排空秒数 | 4.07 | 5.90 | 12.04 |
+| 生成+写入+排空 点/秒 | 158,754 | 149,273 | 154,704 |
+| HTTP p95 ms | 95.31 | 104.58 | 89.62 |
+| 停止后实际磁盘分配 bytes | 41,385,984 | 45,678,592 | 64,675,840 |
+
+1024 点选项的 ACK 吞吐相对原配置下降 4.72%，含排空吞吐下降 5.97%，HTTP p95 增加约 9.72%，磁盘增加约 10.37%。绝非零代价；故默认仍为 8192。保留 WAL fsync、值与时间戳精度。对写入密集或单 Series 长历史为主的实例，优先维持默认或试 2048；聚合仪表盘为主可试 1024。尚待真实负荷下 4/16 并发及百 GB 级冷查询验证。
+
+复现：先用 `industrial-storage-bench.py --keep` 生成 MiniInflux/InfluxDB fixture，再运行（均为独立临时数据目录；路径替换为本地文件）：
+
+```bash
+python scripts/industrial-layout-bench.py --mini /path/to/MiniInflux.dll \
+  --ctl /path/to/miniinfluxctl.dll --influx /path/to/influxd --dotnet /path/to/dotnet \
+  --mini-fixture /path/to/industrial-bench-mini --influx-fixture /path/to/industrial-bench-influx \
+  --work-root /path/to/bench --output /path/to/layout-results.json --points 2048 1024
+Storage__CompactionBlockPoints=1024 python scripts/industrial-storage-bench.py \
+  --engine mini --binary /path/to/MiniInflux.dll --dotnet /path/to/dotnet \
+  --output /path/to/write-1024.json --work-root /path/to/bench
+```
+
+最终本地全量回归 662 项通过（原 653 + 9 项新用例）；1024 在线数据目录的 `inspect storage` 校验 2 个已登记段、0 孤儿段、12,941,500 个字段采样，16,014 列块且最大 1024 点。真实 InfluxDB 1.12.4 portable 烟测通过：默认导入及 1024 查询块导入，再离线 repack 为 512 点，验证 140,000 bulk 行、整数 >2^53、字符串/布尔/浮点、RP、删除、正倒序 LIMIT 与边界、源备份和源段 SHA-256 不变。Native AOT 继续由 GitHub Actions 门控。

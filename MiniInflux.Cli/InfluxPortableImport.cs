@@ -61,7 +61,8 @@ internal static class InfluxPortableImport
                 maxFieldsPerMeasurement: Math.Min(options.Storage.MaxFieldsPerMeasurement, byte.MaxValue),
                 flushIntervalMs: 0, maxBufferPoints: options.Storage.MaxBufferPoints,
                 maxBufferBytes: options.Storage.MaxBufferBytes, compactionIntervalMs: 0,
-                minFreeDiskBytes: options.Storage.MinFreeDiskBytes, walSyncOnWrite: options.Wal.SyncOnWrite))
+                minFreeDiskBytes: options.Storage.MinFreeDiskBytes, walSyncOnWrite: options.Wal.SyncOnWrite,
+                compactionBlockPoints: options.Storage.CompactionBlockPoints))
             {
                 // Preserve the selected DB/RP names and default when that RP is included; import
                 // with unlimited retention so historical data isn't lost on the next startup.
@@ -93,7 +94,8 @@ internal static class InfluxPortableImport
                     }
                 }
                 engine.FlushAll();
-                OfflineShardRepacker.Run(engine, null, null, targetMiB, importOrdering: true, reencode: true);
+                OfflineShardRepacker.Run(engine, null, null, targetMiB, importOrdering: true, reencode: true,
+                    queryBlockPoints: options.Storage.CompactionBlockPoints == 8192 ? null : options.Storage.CompactionBlockPoints);
                 engine.Meta.Save();
                 if (!engine.Health.WriteAvailable || engine.Health.FailureCount != 0)
                     throw new IOException("MiniInflux storage reported a failure while importing");

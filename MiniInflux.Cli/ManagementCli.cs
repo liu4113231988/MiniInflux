@@ -25,6 +25,9 @@ public static class ManagementCli
         if (command != "repack" && HasFlag(commandArgs, "--high-compression"))
             return WriteError(error, "--high-compression is only supported by repack");
 
+        if (command != "repack" && TryGetOption(commandArgs, "--query-block-points", out _))
+            return WriteError(error, "--query-block-points is only supported by repack");
+
         return command switch
         {
             "benchmark" => RunBenchmark(commandArgs, options, output, error),
@@ -45,11 +48,11 @@ public static class ManagementCli
     {
         "--data", "--format", "--path", "--points", "--concurrency", "--dry-run",
         "--db", "--measurement", "--help", "-h", "--influx-inspect", "--output", "--rp", "--target-mib",
-        "--reencode", "--high-compression",
+        "--reencode", "--high-compression", "--query-block-points",
         // Global storage/WAL overrides parsed by CommandLineOptions.
         "--flush-threshold", "--wal-fsync", "--wal-fsync-interval-ms", "--wal-sync-on-write", "--wal-max-file-bytes",
         "--storage-max-series-per-database", "--storage-max-fields-per-measurement",
-        "--storage-max-buffer-points", "--storage-max-buffer-bytes"
+        "--storage-max-buffer-points", "--storage-max-buffer-bytes", "--storage-compaction-block-points"
     };
 
     private static readonly HashSet<string> FlagOptions = new(StringComparer.OrdinalIgnoreCase)
@@ -822,7 +825,7 @@ public static class ManagementCli
 
     private static int RunRepack(string[] args, MiniInfluxOptions options, TextWriter output, TextWriter error)
     {
-        const string usage = "Usage: miniinfluxctl repack --data EXISTING_DIR --output NEW_DIR [--db NAME [--rp NAME]] [--target-mib 1..512] [--reencode] [--high-compression] [--format text|json]";
+        const string usage = "Usage: miniinfluxctl repack --data EXISTING_DIR --output NEW_DIR [--db NAME [--rp NAME]] [--target-mib 1..512] [--reencode] [--high-compression | --query-block-points 256..8192] [--format text|json]";
         if (HasFlag(args, "--help") || HasFlag(args, "-h")) { output.WriteLine(usage); return 0; }
         var format = ParseBenchmarkFormat(args);
         var reencode = HasFlag(args, "--reencode");
@@ -841,6 +844,15 @@ public static class ManagementCli
             if (db != null) IdentifierValidator.ValidateDatabaseName(db);
             if (rp != null) IdentifierValidator.ValidateRetentionPolicyName(rp);
             var mib = ParseRepackTarget(args);
+            int? queryBlockPoints = null;
+            if (TryGetOption(args, "--query-block-points", out var pointText))
+            {
+                if (!int.TryParse(pointText, out var points) || points is < 256 or > 8192)
+                    throw new ArgumentException("--query-block-points must be an integer in 256..8192");
+                if (highCompression)
+                    throw new ArgumentException("--query-block-points cannot be combined with --high-compression");
+                queryBlockPoints = points;
+            }
             var source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(sourceArg));
             var target = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destArg));
             var parent = Path.GetDirectoryName(target) ?? throw new ArgumentException("--output cannot be a filesystem root");
@@ -892,7 +904,7 @@ public static class ManagementCli
                         throw new InvalidDataException("source has corrupt segments or WAL field conflicts; use validate data-dir first");
                     engine.FlushAll();
                     result = OfflineShardRepacker.Run(engine, db, rp, mib, reencode: reencode,
-                        highCompression: highCompression);
+                        highCompression: highCompression, queryBlockPoints: queryBlockPoints);
                     if (!engine.Health.WriteAvailable || engine.Health.FailureCount != 0)
                         throw new IOException("MiniInflux storage reported a failure while repacking");
                     // Synchronize manifest backup with final inputs after all shard swaps.
@@ -909,7 +921,7 @@ public static class ManagementCli
                     DataPath = source, OutputPath = target, ShardsRepacked = result.Shards,
                     FilesBefore = result.FilesBefore, FilesAfter = result.FilesAfter,
                     BytesBefore = result.BytesBefore, BytesAfter = result.BytesAfter, Reencode = reencode,
-                    HighCompression = highCompression,
+                    HighCompression = highCompression, QueryBlockPoints = queryBlockPoints,
                     CopyMilliseconds = copyMilliseconds, TotalMilliseconds = clock.ElapsedMilliseconds
                 };
                 output.WriteLine(JsonSerializer.Serialize(report, CliJsonContext.Default.CliRepackResult));
@@ -926,6 +938,7 @@ public static class ManagementCli
                 output.WriteLine($"bytes_after={result.BytesAfter}");
                 output.WriteLine($"reencode={reencode.ToString().ToLowerInvariant()}");
                 output.WriteLine($"high_compression={highCompression.ToString().ToLowerInvariant()}");
+                if (queryBlockPoints.HasValue) output.WriteLine($"query_block_points={queryBlockPoints.Value}");
                 output.WriteLine($"copy_ms={copyMilliseconds}");
                 output.WriteLine($"total_ms={clock.ElapsedMilliseconds}");
             }
@@ -1282,7 +1295,7 @@ public static class ManagementCli
         output.WriteLine("  miniinfluxctl repair [--data PATH] [--dry-run] [--format text|json]");
         output.WriteLine("    Replay WAL and scan segments. --dry-run clones data to a temp dir first.");
         output.WriteLine();
-        output.WriteLine("  miniinfluxctl repack --data EXISTING_DIR --output NEW_DIR [--db NAME [--rp NAME]] [--target-mib 1..512] [--reencode] [--high-compression] [--format text|json]");
+        output.WriteLine("  miniinfluxctl repack --data EXISTING_DIR --output NEW_DIR [--db NAME [--rp NAME]] [--target-mib 1..512] [--reencode] [--high-compression | --query-block-points 256..8192] [--format text|json]");
         output.WriteLine("  miniinfluxctl compact [--data PATH] [--dry-run] [--format text|json]");
         output.WriteLine("    Flush buffer and merge segments across all shards. --dry-run clones data first.");
         output.WriteLine();
@@ -1316,7 +1329,8 @@ public static class ManagementCli
             maxBufferPoints: options.Storage.MaxBufferPoints,
             maxBufferBytes: options.Storage.MaxBufferBytes,
             compactionIntervalMs: 0,
-            walSyncOnWrite: options.Wal.SyncOnWrite);
+            walSyncOnWrite: options.Wal.SyncOnWrite,
+            compactionBlockPoints: options.Storage.CompactionBlockPoints);
 
     private static string ResolveDataPath(string[] args, MiniInfluxOptions options) =>
         TryGetOption(args, "--data", out var dataPath) ? dataPath : options.DataPath;

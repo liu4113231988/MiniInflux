@@ -22,7 +22,8 @@ public static class CommandLineOptions
                 MaxSeriesPerDatabase = ReadLong(args, "--storage-max-series-per-database", 10_000_000),
                 MaxFieldsPerMeasurement = ReadInt(args, "--storage-max-fields-per-measurement", 1_024),
                 MaxBufferPoints = ReadLong(args, "--storage-max-buffer-points", 1_000_000),
-                MaxBufferBytes = ReadLong(args, "--storage-max-buffer-bytes", 0)
+                MaxBufferBytes = ReadLong(args, "--storage-max-buffer-bytes", 0),
+                CompactionBlockPoints = ReadInt(args, "--storage-compaction-block-points", 8192)
             }
         };
     }

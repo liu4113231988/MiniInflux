@@ -210,4 +210,22 @@ public class StreamingCompactionTests : IDisposable
         Assert.Equal(Enumerable.Range(0, 20).Select(v => (double?)v).ToList(),
             points.Select(p => p.Fields["value"].AsDouble()).ToList());
     }
+    [Fact]
+    public async Task Engine_CompactionBlockPoints_BoundsMergedHistory()
+    {
+        using var engine = new TsdbEngine(_testDir, flushThreshold: 10000, rpCheckIntervalMs: 0,
+            flushIntervalMs: 0, compactionIntervalMs: 0, compactionBlockPoints: 256);
+        for (var batch = 0; batch < 8; batch++)
+        {
+            await engine.WriteAsync("testdb", "autogen", Enumerable.Range(batch * 600, 600)
+                .Select(i => PointAt(i, Ns(i + 1))).ToList());
+            engine.FlushAll();
+        }
+        engine.CompactImportSegments("testdb", "autogen", finish: true);
+        var metas = Directory.GetFiles(_testDir, "*.seg", SearchOption.AllDirectories).SelectMany(SegmentReader.ReadMetadata).ToList();
+        Assert.NotEmpty(metas);
+        Assert.All(metas, m => Assert.InRange(m.PointCount, 1, 256));
+        Assert.Equal(4800, engine.ReadAllPoints("testdb", "autogen", "cpu", null, null).Count);
+    }
+
 }

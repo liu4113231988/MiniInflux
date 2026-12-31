@@ -71,6 +71,84 @@ public sealed class OfflineRepackTests(ITestOutputHelper log) : IDisposable
         Assert.Contains(Read(newEngine), p => p.Time == 100 && p.Value == 99);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RepackCli_QueryBlockPoints_SplitsHistoryAndPreservesExactValues(bool overlap)
+    {
+        var source = Path.Combine(_root, "source");
+        var output = Path.Combine(_root, "short-blocks");
+        using (var engine = Open(source))
+        {
+            var batch = Enumerable.Range(1, 1000).Select(i => new Point
+            {
+                Measurement = "cpu", TimestampNs = i,
+                Tags = new() { ["host"] = "a" },
+                Fields = new()
+                {
+                    ["v"] = FieldValue.FromInteger(9007199254740993L + i),
+                    ["f"] = FieldValue.FromDouble(i / 7.0),
+                    ["b"] = FieldValue.FromBoolean(i % 2 == 0),
+                    ["s"] = FieldValue.FromString($"line {i % 11}\\中文")
+                }
+            }).ToList();
+            engine.Write("plant", "autogen", batch);
+            engine.FlushAll();
+            if (overlap)
+            {
+                Thread.Sleep(2);
+                engine.Write("plant", "autogen", Enumerable.Range(500, 300)
+                    .Select(i => PointAt(i, 9007199254741993L + i)).ToList());
+                engine.FlushAll();
+                engine.DeleteFromMeasurement("plant", "autogen", "cpu", 700, 700);
+            }
+        }
+        var original = Hashes(source);
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var status = ManagementCli.TryRun(["repack", "--data", source, "--output", output,
+            "--query-block-points", "256", "--format", "json"],
+            new MiniInfluxOptions { DataPath = source }, stdout, stderr);
+        Assert.True(status == 0, stderr.ToString());
+        Assert.Equal(original.OrderBy(x => x.Key), Hashes(source).OrderBy(x => x.Key));
+        using var report = JsonDocument.Parse(stdout.ToString());
+        Assert.Equal(256, report.RootElement.GetProperty("QueryBlockPoints").GetInt32());
+        var metas = Directory.GetFiles(output, "*.seg", SearchOption.AllDirectories).SelectMany(SegmentReader.ReadMetadata).ToList();
+        Assert.NotEmpty(metas);
+        Assert.All(metas, m => Assert.InRange(m.PointCount, 1, 256));
+        Assert.True(metas.Count >= 16);
+
+        using var oldEngine = Open(source);
+        using var newEngine = Open(output);
+        oldEngine.Recover(); newEngine.Recover();
+        static IEnumerable<(long TimestampNs, string Field, FieldValue Value)> Read(TsdbEngine engine) =>
+            engine.ReadAllPoints("plant", "autogen", "cpu", null, null)
+                .SelectMany(p => p.Fields.OrderBy(f => f.Key).Select(f => (p.TimestampNs, f.Key, f.Value)));
+        Assert.Equal(Read(oldEngine), Read(newEngine));
+        if (overlap)
+        {
+            Assert.Contains(Read(newEngine), v => v.TimestampNs == 500 && v.Field == "v" && v.Value.Integer == 9007199254742493L);
+            Assert.DoesNotContain(Read(newEngine), v => v.TimestampNs == 700);
+        }
+    }
+
+    [Theory]
+    [InlineData("255", false)]
+    [InlineData("8193", false)]
+    [InlineData("1024", true)]
+    public void RepackCli_InvalidQueryBlockPoints_RejectsBeforeOutput(string points, bool highCompression)
+    {
+        var dest = Path.Combine(_root, "dest");
+        var args = new List<string> { "repack", "--data", Path.Combine(_root, "missing"), "--output", dest,
+            "--query-block-points", points };
+        if (highCompression) args.Add("--high-compression");
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        Assert.Equal(2, ManagementCli.TryRun(args.ToArray(), new MiniInfluxOptions(), stdout, stderr));
+        Assert.Contains("--query-block-points", stderr.ToString());
+        Assert.False(Directory.Exists(dest));
+    }
+
     [Fact]
     public void RepackCli_ReencodeConsolidatesSmallBlocksWithoutChangingPoints()
     {

@@ -21,8 +21,8 @@ b = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(b)
 
 
-def scenarios(samples):
-    mid = samples // 2
+def scenarios(samples, window_shift=0):
+    mid = samples // 2 + window_shift
     lo = b.ORIGIN + (mid - 10) * b.INTERVAL
     hi = b.ORIGIN + (mid + 10) * b.INTERVAL
     # Use exact inclusive/exclusive bounds, including jittered neighboring sweeps.

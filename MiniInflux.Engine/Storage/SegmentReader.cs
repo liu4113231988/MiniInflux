@@ -165,7 +165,10 @@ public static class SegmentReader
     private const int StreamingBufferBytes = 128 * 1024;
 
     private const long OffsetCacheBudget = 32L * 1024 * 1024;
-    private const long OffsetEntryBudget = 4L * 1024 * 1024;
+    // Fine-grained historical blocks increase footer/offset cardinality. Keep
+    // the process-wide 32 MiB cap, but allow one active large index to use more
+    // of it rather than degrading every selective read to a full-file scan.
+    private const long OffsetEntryBudget = 12L * 1024 * 1024;
     private static readonly object s_offsetLock = new();
     private static readonly Dictionary<string, OffsetIndex> s_offsets = new(StringComparer.Ordinal);
     private static long s_offsetBytes;

@@ -101,7 +101,7 @@ run_cli import influxdb-portable --path "$tmp/portable" --data "$tmp/target" --i
 # The unfiltered import includes both databases; --db selects both RPs from just plant.
 test -d "$tmp/target/db/auxiliary"
 run_cli import influxdb-portable --path "$tmp/portable" --db plant --data "$tmp/plant-only" \
-    --influx-inspect "$inspect" --flush-threshold 4096 --format json |
+    --influx-inspect "$inspect" --flush-threshold 4096 --storage-compaction-block-points 1024 --format json |
     jq -e '.Database == "plant" and .Shards == 2 and .DryRun == false' >/dev/null
 test -d "$tmp/plant-only/db/plant/archived"
 test ! -e "$tmp/plant-only/db/auxiliary"
@@ -114,8 +114,8 @@ echo "Compacted bulk import: $segments autogen segments"
 # The standalone CLI must work from imported data with no InfluxDB executable or source backup
 # argument, leave every source file unchanged, and create a bootable new destination.
 (cd "$tmp/plant-only"; find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$tmp/import-before.sha256"
-run_cli repack --data "$tmp/plant-only" --output "$tmp/repacked" --db plant --target-mib 256 --format json |
-    jq -e '.Command == "repack" and .FilesAfter <= .FilesBefore' >/dev/null
+run_cli repack --data "$tmp/plant-only" --output "$tmp/repacked" --db plant --target-mib 256 --query-block-points 512 --format json |
+    jq -e '.Command == "repack" and .FilesAfter <= .FilesBefore and .QueryBlockPoints == 512' >/dev/null
 run_cli inspect storage --data "$tmp/plant-only" --format json |
     jq -e '.RegisteredSegmentFiles == .SegmentFiles and .UnregisteredSegmentFiles == 0 and
         .FieldSamples >= 140000 and
@@ -196,6 +196,16 @@ for chunk in range(0, 140000, 35000):
     bulk = query(f'SELECT v FROM "autogen"."bulk" WHERE time >= {lo} AND time < {hi} GROUP BY *')
     assert len(bulk) == 1 and bulk[0]["tags"] == {"host": "b"}, (chunk, len(bulk))
     assert bulk[0]["values"] == [[bulk_start + i * 1000, i] for i in range(chunk, chunk + 35000)], chunk
+# The shorter-block layout must still choose the newest rows rather than the
+# first physical block, and LIMIT cannot pull timestamps outside the window.
+lo, hi = bulk_start + 65001 * 1000, bulk_start + 66002 * 1000
+descending = query(f'SELECT v FROM "autogen"."bulk" WHERE host=\'b\' AND time >= {lo} AND time < {hi} ORDER BY time DESC LIMIT 3')
+assert [(r["time"], r["v"]) for part in descending for row in part["values"]
+        for r in [dict(zip(part["columns"], row))]] == [
+    (bulk_start + i * 1000, i) for i in (66001, 66000, 65999)], descending
+ascending = query(f'SELECT v FROM "autogen"."bulk" WHERE host=\'b\' AND time >= {lo} AND time < {hi} ORDER BY time ASC LIMIT 3')
+# The normal non-grouped response may include a host column; compare by names.
+assert [dict(zip(part["columns"], row))["v"] for part in ascending for row in part["values"]] == [65001, 65002, 65003], ascending
 schema = dict(query('SHOW FIELD KEYS FROM pump')[0]["values"])
 assert schema == {"count":"integer", "ratio":"float", "ok":"boolean", "msg":"string"}, schema
 PY

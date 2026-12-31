@@ -23,8 +23,15 @@ internal static class OfflineShardRepacker
 
     internal static ShardRepackResult Run(TsdbEngine engine, string? db, string? rp, int targetMiB,
         bool importOrdering = false, int catalogBlockLimit = MaxCatalogBlocks, bool reencode = false,
-        bool highCompression = false)
+        bool highCompression = false, int? queryBlockPoints = null)
     {
+        if (queryBlockPoints is { } points)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(points, 256);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(points, ReencodePoints);
+            if (highCompression)
+                throw new ArgumentException("query-block-points cannot be combined with high-compression");
+        }
         ArgumentOutOfRangeException.ThrowIfLessThan(targetMiB, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(targetMiB, 512);
         var target = (long)targetMiB * 1024 * 1024;
@@ -38,7 +45,7 @@ internal static class OfflineShardRepacker
         var shards = 0;
         long before = 0, after = 0, bytesBefore = 0, bytesAfter = 0;
         var recompressor = highCompression ? new BlockRecompressor() : null;
-        var rewriteSingleFile = reencode || highCompression;
+        var rewriteSingleFile = reencode || highCompression || queryBlockPoints.HasValue;
         foreach (var name in dbs)
         foreach (var policy in manifest.ListRetentionPolicies(name).Where(p => rp == null || p.Name == rp))
         {
@@ -72,13 +79,18 @@ internal static class OfflineShardRepacker
                 }
 
                 var drivePath = OperatingSystem.IsWindows() ? Path.GetPathRoot(files[0])! : dir;
-                using var writer = new PackedWriter(dir, target, new DriveInfo(drivePath), recompressor, cold: reencode);
+                using var writer = new PackedWriter(dir, target, new DriveInfo(drivePath), recompressor,
+                    cold: reencode && !queryBlockPoints.HasValue);
                 using (var reader = new BlockSource())
-                    PackShard(files, writer, reader, catalogBlockLimit, reencode);
+                    PackShard(files, writer, reader, catalogBlockLimit, reencode || queryBlockPoints.HasValue,
+                        queryBlockPoints: queryBlockPoints);
 
                 writer.Finish();
                 var packedSize = writer.Paths.Sum(path => new FileInfo(path).Length);
-                if (rewriteSingleFile && (packedSize > size || (packedSize == size && writer.Paths.Count >= files.Length)))
+                // Size-oriented repacks never replace with a larger layout. The explicit
+                // query-block mode trades additional headers for less decode amplification.
+                if (!queryBlockPoints.HasValue && rewriteSingleFile &&
+                    (packedSize > size || (packedSize == size && writer.Paths.Count >= files.Length)))
                 {
                     foreach (var path in writer.Paths) File.Delete(path);
                     after += files.Length;
@@ -165,13 +177,14 @@ internal static class OfflineShardRepacker
     }
 
     // Reuse the checked v4 block copy/short-block coalescing path for clean L2 history.
-    internal static void PackCleanHistory(string[] files, PackedWriter writer)
+    internal static void PackCleanHistory(string[] files, PackedWriter writer, int pointBudget = ReencodePoints)
     {
         using var reader = new BlockSource();
-        PackShard(files, writer, reader, MaxCatalogBlocks, reencode: true);
+        PackShard(files, writer, reader, MaxCatalogBlocks, reencode: true, coalescePoints: pointBudget);
     }
 
-    private static void PackShard(string[] files, PackedWriter writer, BlockSource reader, int catalogBlockLimit, bool reencode)
+    private static void PackShard(string[] files, PackedWriter writer, BlockSource reader, int catalogBlockLimit, bool reencode,
+        int coalescePoints = ReencodePoints, int? queryBlockPoints = null)
     {
         // If the per-shard catalog cannot fit, spill descriptors by series/field hash. All
         // blocks of the same field stay together; each bucket is processed in bounded memory.
@@ -213,7 +226,7 @@ internal static class OfflineShardRepacker
             }
             if (spill == null)
             {
-                WriteCatalog(catalog, writer, reader, reencode);
+                WriteCatalog(catalog, writer, reader, reencode, queryBlockPoints ?? coalescePoints, queryBlockPoints.HasValue);
                 return;
             }
             foreach (var w in spill) w.Dispose();
@@ -233,7 +246,7 @@ internal static class OfflineShardRepacker
                             m.Kind == FieldKind.String), index)))
                         throw new IOException("a repack bucket exceeds the offline block-index budget");
                 }
-                WriteCatalog(catalog, writer, reader, reencode);
+                WriteCatalog(catalog, writer, reader, reencode, queryBlockPoints ?? coalescePoints, queryBlockPoints.HasValue);
             }
         }
         finally
@@ -263,7 +276,8 @@ internal static class OfflineShardRepacker
         }
     }
 
-    private static void WriteCatalog(BlockCatalog catalog, PackedWriter writer, BlockSource reader, bool reencode)
+    private static void WriteCatalog(BlockCatalog catalog, PackedWriter writer, BlockSource reader, bool reencode,
+        int pointBudget, bool splitForQueries)
     {
         foreach (var group in catalog.Groups.OrderBy(g => g.Key.M, StringComparer.Ordinal)
                      .ThenBy(g => g.Key.T, StringComparer.Ordinal).ThenBy(g => g.Key.F, StringComparer.Ordinal))
@@ -276,7 +290,7 @@ internal static class OfflineShardRepacker
             void FlushPending()
             {
                 if (pending.Count > 1)
-                    ReencodeNonOverlapping(pending, pendingPoints, writer, reader);
+                    ReencodeNonOverlapping(pending, pendingPoints, writer, reader, cold: !splitForQueries);
                 else if (pending.Count == 1)
                     writer.Append(reader.Read(pending[0]), pending[0].Meta);
                 pending.Clear();
@@ -294,11 +308,16 @@ internal static class OfflineShardRepacker
                 if (end == start + 1)
                 {
                     var block = blocks[start].Block;
-                    if (reencode && !block.StringPayload &&
-                        block.Meta.PointCount <= ReencodePoints && block.Length <= ReencodeInputBytes)
+                    if (splitForQueries && block.Meta.PointCount > pointBudget)
+                    {
+                        FlushPending();
+                        SplitBlock(block, reader, writer, pointBudget);
+                    }
+                    else if (reencode && !block.StringPayload &&
+                        block.Meta.PointCount <= pointBudget && block.Length <= ReencodeInputBytes)
                     {
                         if (pending.Count > 0 && (pending[0].Meta.Kind != block.Meta.Kind ||
-                            pendingPoints + block.Meta.PointCount > ReencodePoints ||
+                            pendingPoints + block.Meta.PointCount > pointBudget ||
                             pendingBytes + block.Length > ReencodeInputBytes ||
                             !NearEnough(pending[^1].Meta, block.Meta)))
                             FlushPending();
@@ -315,7 +334,7 @@ internal static class OfflineShardRepacker
                 else
                 {
                     FlushPending();
-                    MergeOverlap(blocks, start, end, reader, writer);
+                    MergeOverlap(blocks, start, end, reader, writer, splitForQueries ? pointBudget : MergePoints);
                 }
             }
             FlushPending();
@@ -332,7 +351,32 @@ internal static class OfflineShardRepacker
         return gap <= 4 * Math.Max(1, Math.Max(left, right));
     }
 
-    private static void ReencodeNonOverlapping(List<Block> blocks, int points, PackedWriter writer, BlockSource reader)
+    private static void SplitBlock(Block block, BlockSource reader, PackedWriter writer, int pointBudget)
+    {
+        if (block.Meta.PointCount * 64L + block.Length > WorkingBytes)
+            throw new IOException("block exceeds the offline re-encoding memory budget");
+        var decoded = SegmentReader.DecodeOfflineBlock(block, reader.Read(block));
+        if (block.StringPayload && decoded.Values.Sum(v => 2L * (v.String?.Length ?? 0))
+            + block.Meta.PointCount * 64L + block.Length > WorkingBytes)
+            throw new IOException("string block exceeds the offline re-encoding memory budget");
+        for (var i = 1; i < decoded.Timestamps.Count; i++)
+            if (decoded.Timestamps[i] <= decoded.Timestamps[i - 1])
+                throw new InvalidDataException("unordered timestamps in segment block");
+        for (var at = 0; at < decoded.Timestamps.Count; at += pointBudget)
+        {
+            var count = Math.Min(pointBudget, decoded.Timestamps.Count - at);
+            writer.Append(decoded with
+            {
+                MinTime = decoded.Timestamps[at],
+                MaxTime = decoded.Timestamps[at + count - 1],
+                Timestamps = decoded.Timestamps.GetRange(at, count),
+                Values = decoded.Values.GetRange(at, count),
+                Stats = null
+            });
+        }
+    }
+
+    private static void ReencodeNonOverlapping(List<Block> blocks, int points, PackedWriter writer, BlockSource reader, bool cold)
     {
         var first = blocks[0].Meta;
         var timestamps = new List<long>(points);
@@ -357,7 +401,7 @@ internal static class OfflineShardRepacker
         using var encoded = new MemoryStream();
         using var encoder = new BinaryWriter(encoded, Encoding.UTF8, leaveOpen: true);
         var meta = SegmentWriter.WriteColumn(encoder, new SegmentColumn(first.Measurement, first.TagsCanonical,
-            first.Field, first.Kind, timestamps[0], timestamps[^1], timestamps, values), cold: true);
+            first.Field, first.Kind, timestamps[0], timestamps[^1], timestamps, values), cold: cold);
         if (encoded.Length + PackedWriter.FooterEntryBytes(meta) < oldBytes)
         {
             writer.Append(encoded.GetBuffer().AsSpan(0, checked((int)encoded.Length)), meta);
@@ -368,12 +412,12 @@ internal static class OfflineShardRepacker
         }
     }
 
-    private static void MergeOverlap(List<Input> blocks, int start, int end, BlockSource reader, PackedWriter writer)
+    private static void MergeOverlap(List<Input> blocks, int start, int end, BlockSource reader, PackedWriter writer, int pointBudget)
     {
         var first = blocks[start].Block.Meta;
         var kind = first.Kind;
-        var timestamps = new List<long>(MergePoints);
-        var values = new List<FieldValue>(MergePoints);
+        var timestamps = new List<long>(pointBudget);
+        var values = new List<FieldValue>(pointBudget);
         long activeBytes = 0, outputBytes = 0;
         var queue = new PriorityQueue<(Input Input, SegmentColumn Column, int At, long Bytes), long>();
 
@@ -426,7 +470,7 @@ internal static class OfflineShardRepacker
             timestamps.Add(ts);
             values.Add(value);
             outputBytes += 48 + 2L * (value.String?.Length ?? 0);
-            if (timestamps.Count >= MergePoints || outputBytes >= 8L * 1024 * 1024) Flush();
+            if (timestamps.Count >= pointBudget || outputBytes >= 8L * 1024 * 1024) Flush();
         }
         Flush();
     }

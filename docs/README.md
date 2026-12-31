@@ -302,6 +302,7 @@ miniinfluxctl import influxdb-portable --path /backups/plant \
     "LastValueCacheMaxEntries": 1000000,
     "FlushColdDurationMs": 600000,
     "CompactionTargetBytes": 536870912,
+    "CompactionBlockPoints": 8192,
     "MaxSegmentFileBytes": 536870912,
     "MinSegmentFileBytes": 0,
     "MinSegmentFillRatio": 0.5,
@@ -366,6 +367,7 @@ miniinfluxctl import influxdb-portable --path /backups/plant \
 - `Storage.LastValueCacheMaxEntries`：last-value 缓存的最大条目数
 - `Storage.FlushColdDurationMs`：低于 `FlushThreshold` 的缓冲数据连续无写入多久后生成 segment；默认 10 分钟，期间数据已由 WAL 持久化且查询可见
 - `Storage.CompactionTargetBytes`：分层压缩每批目标大小；默认 512 MiB，用于减少小 segment 数量，并受单个 shard 实际数据量限制
+- `Storage.CompactionBlockPoints`：现代归并后的单字段列块点数上限（256–8192，默认 8192）；读密集、多测点窄时间窗可试 1024 或 2048，以更多块头/索引换取更少无关解码。不主动重写已有段，不改变 WAL 或热写入刷盘策略。
 - `Wal.Fsync`：是否启用 WAL 定时刷盘（`SyncOnWrite=false` 时生效）。默认写入确认不等待 fsync，进程或系统崩溃可能丢失已确认的写入。
 - `Wal.SyncOnWrite`：启用后，写入队列在确认成功前等待该 WAL 批次执行 `Flush(true)`，代替定时刷盘。建议不接受已确认写入在进程崩溃时丢失的场景设置 `Wal__SyncOnWrite=true`，并对实际卷测试写入延迟和吞吐。该选项不提供副本，也不承诺所有文件系统、卷或硬件在断电后都能恢复。
 - `Wal.FsyncIntervalMs`：WAL fsync 定时器周期，默认 `1000`；仅在定时刷盘模式生效，调度周期不是严格的数据丢失时间上限。设为 `0` 会停用定时刷盘，只在轮转（包括回收当前 WAL 的 checkpoint）及正常关闭时刷盘。
@@ -680,7 +682,7 @@ dotnet test .\MiniInflux.Tests\MiniInflux.Tests.csproj -nologo --no-restore
 
 普通导入也会在正式目录交付前按 shard 完成最终打包。目标值以实际编码后的 MiB 计算，
 默认 512，可选 1–512；目标不是最小文件大小，末尾或小分片可更小，单个不可拆的编码块也可超出目标。
-现有 v4 段格式不变。离线打包时直接搬运不重叠的块，重叠块解码去重。导入最后一轮也启用短块重编码。在线归并按实际编码字节（含页尾索引）打包，默认输出列块最多 8,192 点；L2 对无删除标记、无限保留期、无时间重叠且已有界的 v4 块可直接搬运或合并短块。保留策略裁剪、重叠去重和旧格式继续走解码归并路径。
+现有 v4 段格式不变。离线打包时直接搬运不重叠的块，重叠块解码去重。导入最后一轮也启用短块重编码。在线归并按实际编码字节（含页尾索引）打包，默认输出列块最多 8,192 点（可配置 `Storage.CompactionBlockPoints`）；L2 对无删除标记、无限保留期、无时间重叠且已有界的 v4 块可直接搬运或合并短块。保留策略裁剪、重叠去重和旧格式继续走解码归并路径。
 
 如果目标是减少实际字节数，而不仅是文件数，`repack` 可加 `--reencode`。它会尝试把相同 series/field
 中连续的短数值或布尔编码块合并（最多 8,192 点），比较实际编码体和索引的大小，只有缩小才采用。
@@ -696,3 +698,18 @@ Brotli 时间戳和值载荷，逐个载荷保留体积更小的版本。原始�
 ```powershell
 .\miniinfluxctl.exe repack --data "D:\MiniInflux\data" --output "D:\MiniInflux\data-dense" --db ofm_tsdb --high-compression
 ```
+
+
+#### 查询优先：缩短历史列块
+
+多测点的短时间窗口查询可能需要解码大量窗口外样本。若需要优先降低此类延迟，可在停服后使用：
+
+```powershell
+.\miniinfluxctl.exe repack --data "D:\MiniInflux\data" --output "D:\MiniInflux\data-query" --db ofm_tsdb --query-block-points 1024
+.\miniinfluxctl.exe validate data-dir --data "D:\MiniInflux\data-query"
+.\miniinfluxctl.exe inspect storage --data "D:\MiniInflux\data-query" --format json
+```
+
+`--query-block-points 256..8192` 与普通减容模式不同：即使选定分片只有一个文件或输出字节数增加，仍按指定点数拆分过长的 v4 列块。保留无损字段与纳秒时间戳，重叠数据仍按最后写入获胜处理，删除标记和保留策略仍然有效。不与 `--high-compression` 同时使用；不会增加压缩等级。输出文件仍按 `--target-mib` 打包，列块变多不等同于 segment 文件变多。源目录不变，请在验证输出目录且完成真实业务查询对照后再切换。
+
+如需让后续在线归并保持相同粒度，将服务配置改为 `Storage.CompactionBlockPoints=1024`（环境变量 `Storage__CompactionBlockPoints=1024`）；配置保持默认 8192 时，后续归并可能重新合成较长的块。对于尚未导入的备份，可在 import 命令增加 `--storage-compaction-block-points 1024`，直接生成相同上限的历史列块；离线 compact 也接受该设置，但只处理满足归并条件的段，已有大块应使用 repack。

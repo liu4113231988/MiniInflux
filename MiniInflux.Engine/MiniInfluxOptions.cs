@@ -101,6 +101,7 @@ public sealed class MiniInfluxOptions
                 MaxQueryMemoryBytes = ReadLong(config, 512L * 1024 * 1024, "Storage:MaxQueryMemoryBytes"),
                 MinFreeDiskBytes = Math.Max(0, ReadLong(config, 1L * 1024 * 1024 * 1024, "Storage:MinFreeDiskBytes")),
                 FlushColdDurationMs = ReadInt(config, 600_000, "Storage:FlushColdDurationMs"),
+                CompactionBlockPoints = ReadInt(config, 8192, "Storage:CompactionBlockPoints"),
                 CompactionTargetBytes = ReadLong(config, 512L * 1024 * 1024, "Storage:CompactionTargetBytes"),
                 MaxSegmentFileBytes = ReadLong(config, 512L * 1024 * 1024, "Storage:MaxSegmentFileBytes"),
             MinSegmentFileBytes = ReadLong(config, 0L, "Storage:MinSegmentFileBytes"),
@@ -304,6 +305,9 @@ public sealed class StorageOptions
     public long MinFreeDiskBytes { get; init; } = 1L * 1024 * 1024 * 1024;
     public int FlushColdDurationMs { get; init; } = 600_000;
     public long CompactionTargetBytes { get; init; } = 512L * 1024 * 1024;
+    /// <summary>Maximum samples per merged historical field block (256..8192).
+    /// Shorter blocks reduce time-window decode amplification, with more metadata.</summary>
+    public int CompactionBlockPoints { get; init; } = 8192;
     /// <summary>Hard cap on a single flushed <c>.seg</c> file's estimated size. FlushLocked splits a
     /// shard's pending points into chunks of at most this many bytes so segment files never exceed
     /// the configured limit; smaller flushes land in one file (compacted later).</summary>
