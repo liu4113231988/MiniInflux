@@ -148,7 +148,7 @@ MiniInflux is usable as an InfluxDB 1.x compatible subset for small single-node 
 - WAL + Segment 存储
   - 查询保留 compaction 旧段直到读取结束；合并编码可并行，发布、元数据缓存失效与旧段删除在读取完成后进行。长时间查询或未释放的流式枚举会延后合并发布；这不提供与并发写入、删除之间的完整事务快照。
 - Segment v4 列编码（codec 字节自 v3 引入）：时间戳 `delta-of-delta/Gorilla`、浮点 `legacy XOR/Gorilla`、整数 delta、bool bit-pack、string 字典
-- 自适应浮点压缩策略：在 `legacy_raw`、`legacy_brotli`、`gorilla_raw` 之间按体积/速度折中选择
+- 自适应浮点压缩策略：热数据保持 `legacy_raw`、`legacy_brotli`、`gorilla_raw` 的体积/速度折中选择；L2 历史重编码仅在候选显示明显可压缩性时尝试 `gorilla_brotli`，避免为很小的节省增加解码 CPU。所有候选继续使用 v4 既有编码标识。
 - 存储健壮性
   - 在线备份一致性：备份前 flush + WAL checkpoint，备份期间暂停 compaction/shard 过期，manifest 最后拷贝并补齐引用段
   - 墓碑 GC：compaction 全量重写 shard 后回收已应用的 delete 覆盖范围，DELETE 不再留下永久读放大
@@ -361,7 +361,7 @@ miniinfluxctl import influxdb-portable --path /backups/plant \
 - `Storage.MaxConcurrentQueries`：同时执行的查询数量上限；`0` 表示不限制
 - `Storage.MaxSegmentFileBytes`：单个 segment 文件的目标大小上限，默认 512 MiB
 - `Storage.MinSegmentFileBytes`：flush 门控——估算字节低于该值的缓冲数据暂不生成 segment（避免小文件散射），累积到更大体积或冷数据超时后再落盘；`0` 表示不限制。WAL 已持久化这些点，延迟只推迟 WAL 截断，不丢数据
-- `Storage.MinSegmentFillRatio`：分层压缩输出文件的尾合并填充率下限——输出达到 `MaxSegmentFileBytes × 该比例` 后才切分下一个文件，避免压缩产出过小的尾段；不用于过滤输入 segment
+- `Storage.MinSegmentFillRatio`：普通 flush 和旧版物化归并的尾合并填充率下限，不用于过滤输入 segment。现代在线/离线归并以实际编码字节及索引大小切分输出，最后一个文件允许小于目标；单个无法拆分的块可能超出目标。
 - `Storage.CompactionMaxWriteBytesPerSecond`：分层压缩的写入限速（字节/秒）；`0` 表示不限速
 - `Storage.LastValueCacheMaxEntries`：last-value 缓存的最大条目数
 - `Storage.FlushColdDurationMs`：低于 `FlushThreshold` 的缓冲数据连续无写入多久后生成 segment；默认 10 分钟，期间数据已由 WAL 持久化且查询可见
@@ -650,6 +650,16 @@ dotnet test .\MiniInflux.Tests\MiniInflux.Tests.csproj -nologo --no-restore
 旧格式缺少 footer 时仍会完整验证文件并以有界内存读取。查询首次访问某个 segment 时继续验证正文 CRC32C，
 支持的 x64/ARM64 CPU 会使用硬件加速；文件格式、数据和校验值保持兼容，不需要重新导入。
 
+### 离线存储空间分析
+
+停止服务后，可对完整数据目录检查每类文件的占用、已登记段文件与孤儿文件、v1–v4 块点数分布以及各编码载荷和元数据的占用。分析读取文件框架并校验 CRC，不解码全部测点，也不恢复、修改或重新打包源数据。
+
+```powershell
+.\miniinfluxctl.exe inspect storage --data "D:\MiniInflux\data" --format json
+```
+
+根据 `wal`、`meta` 与段文件占用、短块数量、时间戳/值压缩载荷及真实业务查询延迟，再决定是否离线 `repack --reencode` 或使用 `--high-compression`。目录中未登记的段或损坏文件不会被当作健康数据报告。
+
 ### 离线归并已导入的 MiniInflux 数据
 
 先停止对源目录写入的 MiniInflux 服务。对已经完成导入的完整数据目录运行：
@@ -670,11 +680,11 @@ dotnet test .\MiniInflux.Tests\MiniInflux.Tests.csproj -nologo --no-restore
 
 普通导入也会在正式目录交付前按 shard 完成最终打包。目标值以实际编码后的 MiB 计算，
 默认 512，可选 1–512；目标不是最小文件大小，末尾或小分片可更小，单个不可拆的编码块也可超出目标。
-现有 v4 段格式不变，时间不重叠的编码块直接搬运，重叠块才解码合并。后台在线归并阈值不变。
+现有 v4 段格式不变。离线打包时直接搬运不重叠的块，重叠块解码去重。导入最后一轮也启用短块重编码。在线归并按实际编码字节（含页尾索引）打包，默认输出列块最多 8,192 点；L2 对无删除标记、无限保留期、无时间重叠且已有界的 v4 块可直接搬运或合并短块。保留策略裁剪、重叠去重和旧格式继续走解码归并路径。
 
 如果目标是减少实际字节数，而不仅是文件数，`repack` 可加 `--reencode`。它会尝试把相同 series/field
-中连续的短数值或布尔编码块合并（最多 2,048 点），比较实际编码体和索引的大小，只有缩小才采用。
-普通 `repack` 和在线读写行为不变；此模式不跨 shard、不合并字符串块和大跨度间隔，不改源目录或 v4 格式。
+中连续的短数值或布尔编码块合并（最多 8,192 点），比较实际编码体和索引的大小，只有缩小才采用。
+普通 `repack` 不对非重叠块重编码；该模式不跨 shard、不合并字符串块和大跨度间隔，不改源目录或 v4 格式。
 离线转换更耗 CPU，不保证不同数据分布都能明显缩小；用 `bytes_before` / `bytes_after` 看选定范围的 segment 字节数，
 另用整个目录的文件大小求和对比 `wal`、`meta` 和未选中的内容。
 

@@ -216,7 +216,7 @@ public static class SegmentWriter
         }
     }
 
-    internal static SegmentColumnMeta WriteColumn(BinaryWriter bw, SegmentColumn column)
+    internal static SegmentColumnMeta WriteColumn(BinaryWriter bw, SegmentColumn column, bool cold = false)
     {
         var kind = column.Kind;
         var ts = column.Timestamps;
@@ -226,7 +226,7 @@ public static class SegmentWriter
             timestampBlock = CompressionCodec.EncodeTimestampsAdaptive(ts);
         ValueEncodedBlock valueBlock;
         using (WriteDiagnostics.Measure(WriteDiagnostics.Stage.ValueEncode))
-            valueBlock = CompressionCodec.EncodeValuesAdaptive(kind, vals);
+            valueBlock = cold ? CompressionCodec.EncodeValuesCold(kind, vals) : CompressionCodec.EncodeValuesAdaptive(kind, vals);
         WriteString(bw, column.Measurement);
         WriteString(bw, column.TagsCanonical);
         WriteString(bw, column.Field);

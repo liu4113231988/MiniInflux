@@ -33,6 +33,7 @@ public sealed class Compactor
     private readonly object _compactionLock = new();
     private readonly Func<IDisposable>? _beginPublish;
     private readonly Action? _segmentsPublished;
+    private readonly Action<string, string, IReadOnlyList<string>>? _segmentsReplaced;
     private long _totalRuns;
     private long _totalTasks;
     private long _totalSegmentsMerged;
@@ -51,11 +52,13 @@ public sealed class Compactor
         long maxSegmentFileBytes = 0, double segmentFillRatio = 0.5,
         long maxWriteBytesPerSecond = 0, Func<string, long>? inFlightFlushMinTs = null,
         Func<IDisposable>? beginPublish = null, Action? segmentsPublished = null,
-        int mergedColumnPointBudget = 512 * 1024)
+        int mergedColumnPointBudget = 8192,
+        Action<string, string, IReadOnlyList<string>>? segmentsReplaced = null)
     {
         _manifest = manifest;
         _beginPublish = beginPublish;
         _segmentsPublished = segmentsPublished;
+        _segmentsReplaced = segmentsReplaced;
         _shardManager = shardManager;
         _tombstones = tombstones;
         _schema = schema;
@@ -411,9 +414,15 @@ public sealed class Compactor
         // Footer metadata per input, read once: drives group enumeration, batch sizing, and the
         // legacy-format detection.
         var inputMetas = new List<(string Path, List<SegmentColumnMeta> Metas)>(orderedInputs.Count);
+        var allV4 = true;
         foreach (var file in orderedInputs)
         {
-            try { inputMetas.Add((file.Path, SegmentReader.ReadMetadata(file.Path))); }
+            try
+            {
+                var read = SegmentReader.ReadMetadataWithInfo(file.Path);
+                inputMetas.Add((file.Path, read.Metadata));
+                allV4 &= read.UsedFooter;
+            }
             catch (Exception ex) { _health?.RecordFailure("compaction_metadata", ex); return false; }
         }
 
@@ -461,55 +470,50 @@ public sealed class Compactor
             .ThenBy(k => k.Field, StringComparer.Ordinal)
             .ToList();
 
-        // Pre-estimate every group's output bytes from metadata so the chunker's remaining-bytes
-        // check (no tiny trailing file) still works with lazy merging.
-        long totalEstimate = 0;
-        var groupEstimate = new Dictionary<(string Meas, string Tags, string Field), long>();
-        foreach (var g in orderedGroups)
+        // Online packing uses the same v4 writer as offline repack: the limit is applied
+        // to actual encoded blocks including the footer, not uncompressed estimates.
+        // Only one encoded column and footer descriptors are retained in the writer.
+        using var writer = new OfflineShardRepacker.PackedWriter(shardDir, _maxSegmentFileBytes,
+            drive: null, recompressor: null, level: outputLevel, sequenceOverride: nowMs,
+            cold: outputLevel >= 2, onFileWritten: _maxWriteBytesPerSecond > 0 ? ThrottleAfterWrite : null);
+        // Only take the copy path when no filtering, legacy normalization, conflict resolution
+        // or large-block splitting is needed. A concurrent delete remains authoritative via the
+        // tombstone version and read filtering; it cannot retire coverage from this output.
+        var cleanHistory = allV4 && !hasLegacyTagColumns && outputLevel >= 2 &&
+            !retentionCutoffNs.HasValue && !_tombstones.HasTombstones(db) &&
+            _mergedColumnPointBudget == 8192 && groups.Values.All(NonOverlappingBounded);
+        if (cleanHistory)
         {
-            long est = 0;
-            foreach (var (_, meta) in groups[g]) est += EstimateGroupBytes(meta);
-            groupEstimate[g] = est;
-            totalEstimate += est;
+            OfflineShardRepacker.PackCleanHistory(orderedInputs.Select(f => f.Path).ToArray(), writer);
+            _manifest.UpdateIndexes(db, orderedGroups.Select(g => (g.Meas, g.Tags, ParseTags(g.Tags))));
         }
-
-        // ponytail: honor MaxSegmentFileBytes on the *output* too. Merged columns are packed into
-        // chunks of at most the cap (column-aligned so each output file stays a valid segment), with
-        // the same tail-merge fill rule as the flush path.
-        var mergedPaths = new List<string>();
-        var chunk = new List<SegmentColumn>(Math.Min(orderedGroups.Count, 1 << 14));
-        long chunkBytes = 0;
-        var fillFloor = (long)(_maxSegmentFileBytes * _segmentFillRatio);
-        var remaining = totalEstimate;
-
-        (string Meas, string Tags, string Field)? lastGroup = null;
-        foreach (var col in MergeColumnsStreaming(db, rp, inputMetas, groups, orderedGroups, retentionCutoffNs))
+        else
         {
-            var colBytes = EstimateColumnBytes(col);
-            // A group may now yield multiple point-budgeted columns; subtract its estimate once.
-            var groupKey = (col.Measurement, col.TagsCanonical, col.Field);
-            if (lastGroup == null || lastGroup != groupKey)
-            {
-                remaining -= groupEstimate[groupKey];
-                lastGroup = groupKey;
-            }
-            if (chunk.Count > 0 && chunkBytes >= fillFloor && chunkBytes + colBytes > _maxSegmentFileBytes
-                && remaining >= fillFloor)
-            {
-                WriteMergedChunk(shardDir, outputLevel, nowMs, chunk, mergedPaths);
-                chunk.Clear();
-                chunkBytes = 0;
-            }
-            chunk.Add(col);
-            chunkBytes += colBytes;
+            foreach (var col in MergeColumnsStreaming(db, rp, inputMetas, groups, orderedGroups, retentionCutoffNs))
+                writer.Append(col);
         }
-        if (chunk.Count > 0)
-            WriteMergedChunk(shardDir, outputLevel, nowMs, chunk, mergedPaths);
+        writer.Finish();
+        var mergedPaths = writer.Paths;
 
         var finalized = FinalizeCompaction(db, rp, shard.Id, orderedInputs, mergedPaths);
         if (finalized) TryRetireTombstones(db, rp, shard, orderedInputs, mergedPaths, gcFloor, tombstoneVersionAtRead);
         else CleanupOrphanOutputs(db, rp, shard.Id, outputLevel);
         return finalized;
+    }
+
+    private static bool NonOverlappingBounded(List<(int FileIdx, SegmentColumnMeta Meta)> entries)
+    {
+        long previous = 0;
+        bool first = true;
+        foreach (var entry in entries.OrderBy(e => e.Meta.MinTime))
+        {
+            var meta = entry.Meta;
+            if (meta.PointCount <= 0 || meta.PointCount > 8192 || (!first && meta.MinTime <= previous))
+                return false;
+            previous = meta.MaxTime;
+            first = false;
+        }
+        return true;
     }
 
     /// <summary>
@@ -969,6 +973,7 @@ public sealed class Compactor
         }
 
         _segmentsPublished?.Invoke();
+        _segmentsReplaced?.Invoke(db, rp, sourceFiles.Select(f => f.Path).ToArray());
         foreach (var source in sourceFiles)
             TryDelete(source.Path);
 

@@ -105,6 +105,11 @@ public static class CompressionCodec
         return ChooseAdaptiveFloatBlock(values);
     }
 
+    // Cold output may spend additional CPU only when a cheap candidate indicates substantial
+    // compressibility. Keep the hot flush codec policy and all v4 decoder IDs unchanged.
+    internal static ValueEncodedBlock EncodeValuesCold(FieldKind kind, IReadOnlyList<FieldValue> values)
+        => kind == FieldKind.Float ? ChooseAdaptiveFloatBlock(values, cold: true) : EncodeValuesAdaptive(kind, values);
+
     public static ValueEncodedBlock EncodeValuesBlock(FieldKind kind, ValueCodecKind codec, IReadOnlyList<FieldValue> values)
     {
         var payload = EncodeValues(kind, codec, values);
@@ -163,7 +168,7 @@ public static class CompressionCodec
         return new ValueEncodedBlock(bestBase.Codec, compressed.Compression, compressed.Payload);
     }
 
-    private static ValueEncodedBlock ChooseAdaptiveFloatBlock(IReadOnlyList<FieldValue> values)
+    private static ValueEncodedBlock ChooseAdaptiveFloatBlock(IReadOnlyList<FieldValue> values, bool cold = false)
     {
         // Both legacy candidates use identical encoded bytes; only their compression differs.
         var legacy = EncodeValuesLegacy(FieldKind.Float, values);
@@ -175,10 +180,28 @@ public static class CompressionCodec
         };
 
         var minBytes = candidates.Min(candidate => candidate.Payload.Length);
-        return candidates
+        var baseline = candidates
             .OrderBy(candidate => ScoreFloatCandidate(candidate, minBytes))
             .ThenBy(candidate => candidate.Payload.Length)
             .First();
+        if (!cold || values.Count < 128)
+            return baseline;
+
+        // Do not exchange a tiny space saving for expensive decompression. For already
+        // strongly compressible blocks, try Gorilla+Brotli as the additional v4 candidate.
+        var rawMin = Math.Min(candidates[0].Payload.Length, candidates[2].Payload.Length);
+        if (candidates[1].Payload.Length * 2L > rawMin &&
+            candidates[2].Payload.Length * 2L > values.Count)
+            return baseline;
+
+        var gorilla = new ValueEncodedBlock(ValueCodecKind.Gorilla, BlockCompressionKind.Brotli,
+            CompressBrotli(candidates[2].Payload));
+        var dense = candidates[1].Payload.Length <= gorilla.Payload.Length ? candidates[1] : gorilla;
+        // A new compressed decode path needs at least a 50% space saving relative to RAW;
+        // when already compressed require at least a 20% improvement over the existing output.
+        var threshold = baseline.Compression == BlockCompressionKind.None ? 2L : 5L;
+        var factor = baseline.Compression == BlockCompressionKind.None ? 1L : 4L;
+        return dense.Payload.Length * threshold <= baseline.Payload.Length * factor ? dense : baseline;
     }
 
     private static (BlockCompressionKind Compression, byte[] Payload) MaybeCompress(byte[] payload)

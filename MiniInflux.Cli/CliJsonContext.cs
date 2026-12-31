@@ -1,6 +1,7 @@
 using System.Text.Json.Serialization;
 
 [JsonSerializable(typeof(CliInspectSegmentResult))]
+[JsonSerializable(typeof(MiniInflux.Cli.CliStorageFootprintResult))]
 [JsonSerializable(typeof(CliInspectWalResult))]
 [JsonSerializable(typeof(CliInspectManifestResult))]
 [JsonSerializable(typeof(CliInspectSchemaResult))]

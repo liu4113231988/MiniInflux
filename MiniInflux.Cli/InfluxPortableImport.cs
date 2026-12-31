@@ -93,7 +93,7 @@ internal static class InfluxPortableImport
                     }
                 }
                 engine.FlushAll();
-                OfflineShardRepacker.Run(engine, null, null, targetMiB, importOrdering: true);
+                OfflineShardRepacker.Run(engine, null, null, targetMiB, importOrdering: true, reencode: true);
                 engine.Meta.Save();
                 if (!engine.Health.WriteAvailable || engine.Health.FailureCount != 0)
                     throw new IOException("MiniInflux storage reported a failure while importing");

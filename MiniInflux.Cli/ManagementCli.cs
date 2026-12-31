@@ -123,12 +123,13 @@ public static class ManagementCli
     {
         if (args.Length == 0)
         {
-            error.WriteLine("missing inspect target: expected 'segment', 'wal', 'manifest', 'schema', or 'tombstone'");
+            error.WriteLine("missing inspect target: expected 'segment', 'wal', 'manifest', 'schema', 'tombstone', or 'storage'");
             return 1;
         }
 
         return args[0].Trim().ToLowerInvariant() switch
         {
+            "storage" => RunInspectStorage(args.Skip(1).ToArray(), options, output, error),
             "segment" => RunInspectSegment(args.Skip(1).ToArray(), output, error),
             "wal" => RunInspectWal(args.Skip(1).ToArray(), options, output, error),
             "manifest" => RunInspectManifest(args.Skip(1).ToArray(), options, output, error),
@@ -136,6 +137,37 @@ public static class ManagementCli
             "tombstone" => RunInspectTombstone(args.Skip(1).ToArray(), options, output, error),
             _ => WriteError(error, $"unsupported inspect target: {args[0]}")
         };
+    }
+
+    private static int RunInspectStorage(string[] args, MiniInfluxOptions options, TextWriter output, TextWriter error)
+    {
+        var format = ParseBenchmarkFormat(args);
+        if (HasFlag(args, "--help") || HasFlag(args, "-h"))
+        {
+            output.WriteLine("Usage: miniinfluxctl inspect storage [--data PATH] [--format text|json]");
+            return 0;
+        }
+        // Do not silently ignore options which would imply a filtered or mutating operation.
+        for (var i = 0; i < args.Length; i += 2)
+            if (!(args[i].Equals("--data", StringComparison.OrdinalIgnoreCase) ||
+                args[i].Equals("--format", StringComparison.OrdinalIgnoreCase)))
+                return WriteError(error, $"unsupported inspect storage option: {args[i]}");
+        if (format is not ("text" or "json"))
+            return WriteError(error, $"unsupported inspect storage output format: {format}");
+        try
+        {
+            var result = StorageFootprintAnalyzer.Analyze(ResolveDataPath(args, options));
+            if (format == "json")
+                output.WriteLine(JsonSerializer.Serialize(result, CliJsonContext.Default.CliStorageFootprintResult));
+            else
+                StorageFootprintAnalyzer.WriteText(result, output);
+            return result.UnregisteredSegmentFiles == 0 ? 0 : 2;
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or InvalidDataException or
+            UnauthorizedAccessException or JsonException or OverflowException)
+        {
+            return WriteError(error, $"storage inspection failed: {ex.Message}");
+        }
     }
 
     private static int RunInspectSegment(string[] args, TextWriter output, TextWriter error)
@@ -1199,7 +1231,7 @@ public static class ManagementCli
         output.WriteLine("Commands:");
         output.WriteLine();
         output.WriteLine("  benchmark     Run a local write/query benchmark against the data directory.");
-        output.WriteLine("  inspect       Inspect internal storage files (segment, wal, manifest, schema, tombstone).");
+        output.WriteLine("  inspect       Inspect internal storage files (segment, wal, manifest, schema, tombstone, storage).");
         output.WriteLine("  validate      Validate data directory integrity.");
         output.WriteLine("  repair        Recover from WAL and scan segments for corruption.");
         output.WriteLine("  compact       Run threshold-based compaction across all shards.");
@@ -1225,6 +1257,9 @@ public static class ManagementCli
         output.WriteLine();
         output.WriteLine("  miniinfluxctl benchmark [--points N] [--concurrency N] [--format text|json|prometheus] [--data PATH]");
         output.WriteLine("    Run a self-contained benchmark. Default: 10,000 points, concurrency 1.");
+        output.WriteLine();
+        output.WriteLine("  miniinfluxctl inspect storage [--data PATH] [--format text|json]");
+        output.WriteLine("    Report physical file bytes, segment payload/header/footer and codec/block distributions. Offline CRC scan; no changes to data.");
         output.WriteLine();
         output.WriteLine("  miniinfluxctl inspect segment --path FILE [--format text|json]");
         output.WriteLine("    Print metadata for a single .seg file.");

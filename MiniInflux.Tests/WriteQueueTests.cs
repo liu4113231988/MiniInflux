@@ -93,8 +93,10 @@ public sealed class WriteQueueTests : IDisposable
             ]))
             .ToArray();
 
-        Assert.True(SpinWait.SpinUntil(() => queue.PendingRequests == requests.Length, TimeSpan.FromSeconds(5)));
-
+        // Capacity equals the number of submissions, so every WriteAsync can hand off
+        // synchronously. The worker is free to complete some requests before we dispose;
+        // requiring every request to be pending simultaneously raced that worker and
+        // sometimes waited forever for a count that could never recur.
         var dispose = Task.Run(queue.Dispose);
         var results = await Task.WhenAll(requests).WaitAsync(TimeSpan.FromSeconds(10));
         await dispose.WaitAsync(TimeSpan.FromSeconds(10));

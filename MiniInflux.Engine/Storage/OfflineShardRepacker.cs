@@ -17,7 +17,7 @@ internal static class OfflineShardRepacker
     private const int MaxCatalogBlocks = 500_000;
     private const int MergePoints = 32 * 1024;
     // Limit added read amplification from coalescing short historical blocks.
-    private const int ReencodePoints = 2048;
+    private const int ReencodePoints = 8192;
     private const int ReencodeInputBytes = 512 * 1024;
     private readonly record struct Input(Block Block, int Precedence);
 
@@ -72,7 +72,7 @@ internal static class OfflineShardRepacker
                 }
 
                 var drivePath = OperatingSystem.IsWindows() ? Path.GetPathRoot(files[0])! : dir;
-                using var writer = new PackedWriter(dir, target, new DriveInfo(drivePath), recompressor);
+                using var writer = new PackedWriter(dir, target, new DriveInfo(drivePath), recompressor, cold: reencode);
                 using (var reader = new BlockSource())
                     PackShard(files, writer, reader, catalogBlockLimit, reencode);
 
@@ -99,7 +99,7 @@ internal static class OfflineShardRepacker
         return new(shards, before, after, bytesBefore, bytesAfter);
     }
 
-    private sealed class BlockRecompressor
+    internal sealed class BlockRecompressor
     {
         internal const int StatsBytes = 3 * sizeof(double) + sizeof(int);
         private const int BufferBytes = 4 * 1024 * 1024;
@@ -162,6 +162,13 @@ internal static class OfflineShardRepacker
             _column.Advance(sizeof(int));
             _column.Write(payload);
         }
+    }
+
+    // Reuse the checked v4 block copy/short-block coalescing path for clean L2 history.
+    internal static void PackCleanHistory(string[] files, PackedWriter writer)
+    {
+        using var reader = new BlockSource();
+        PackShard(files, writer, reader, MaxCatalogBlocks, reencode: true);
     }
 
     private static void PackShard(string[] files, PackedWriter writer, BlockSource reader, int catalogBlockLimit, bool reencode)
@@ -350,7 +357,7 @@ internal static class OfflineShardRepacker
         using var encoded = new MemoryStream();
         using var encoder = new BinaryWriter(encoded, Encoding.UTF8, leaveOpen: true);
         var meta = SegmentWriter.WriteColumn(encoder, new SegmentColumn(first.Measurement, first.TagsCanonical,
-            first.Field, first.Kind, timestamps[0], timestamps[^1], timestamps, values));
+            first.Field, first.Kind, timestamps[0], timestamps[^1], timestamps, values), cold: true);
         if (encoded.Length + PackedWriter.FooterEntryBytes(meta) < oldBytes)
         {
             writer.Append(encoded.GetBuffer().AsSpan(0, checked((int)encoded.Length)), meta);
@@ -456,7 +463,7 @@ internal static class OfflineShardRepacker
 
     // v4 writer with actual encoded lengths. Only one encoded block and the output footer
     // metadata are retained; CRC is streamed after patching the column count in the header.
-    private sealed class PackedWriter(string dir, long targetBytes, DriveInfo drive, BlockRecompressor? recompressor) : IDisposable
+    internal sealed class PackedWriter(string dir, long targetBytes, DriveInfo? drive, BlockRecompressor? recompressor, int level = 2, long? sequenceOverride = null, bool cold = false, Action<long>? onFileWritten = null) : IDisposable
     {
         private readonly List<SegmentColumnMeta> _metadata = [];
         private readonly byte[] _crcBuffer = new byte[128 * 1024];
@@ -470,7 +477,7 @@ internal static class OfflineShardRepacker
         {
             using var stream = new MemoryStream();
             using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
-            var meta = SegmentWriter.WriteColumn(writer, column);
+            var meta = SegmentWriter.WriteColumn(writer, column, cold);
             Append(stream.GetBuffer().AsSpan(0, (int)stream.Length), meta);
         }
 
@@ -489,10 +496,10 @@ internal static class OfflineShardRepacker
             if (_file == null)
             {
                 // Leave a safety reserve while the current shard's source files are still present.
-                if (drive.AvailableFreeSpace < Math.Max(targetBytes, body.Length) + 128L * 1024 * 1024)
+                if (drive != null && drive.AvailableFreeSpace < Math.Max(targetBytes, body.Length) + 128L * 1024 * 1024)
                     throw new IOException("insufficient free disk space to repack shard");
-                var sequence = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                _path = Path.Combine(dir, $"l2-{sequence}-{Guid.NewGuid():N}.seg");
+                var sequence = sequenceOverride ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                _path = Path.Combine(dir, $"l{level}-{sequence}-{Guid.NewGuid():N}.seg");
                 _file = new FileStream(_path + ".tmp", FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 128 * 1024);
                 _binary = new BinaryWriter(_file, Encoding.UTF8, leaveOpen: true);
                 _binary.Write(0x4D545344u);
@@ -541,6 +548,7 @@ internal static class OfflineShardRepacker
             _binary = null;
             _metadata.Clear();
             _footerBytes = 0;
+            onFileWritten?.Invoke(new FileInfo(path).Length);
         }
 
         public void Dispose()

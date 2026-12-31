@@ -116,6 +116,10 @@ echo "Compacted bulk import: $segments autogen segments"
 (cd "$tmp/plant-only"; find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$tmp/import-before.sha256"
 run_cli repack --data "$tmp/plant-only" --output "$tmp/repacked" --db plant --target-mib 256 --format json |
     jq -e '.Command == "repack" and .FilesAfter <= .FilesBefore' >/dev/null
+run_cli inspect storage --data "$tmp/plant-only" --format json |
+    jq -e '.RegisteredSegmentFiles == .SegmentFiles and .UnregisteredSegmentFiles == 0 and
+        .FieldSamples >= 140000 and
+        .SegmentBytes == (.TimestampPayloadBytes + .ValuePayloadBytes + .BlockHeaderBytes + .FooterBytes + .FileFramingBytes)' >/dev/null
 (cd "$tmp/plant-only"; sha256sum -c "$tmp/import-before.sha256")
 
 if run_cli import influxdb-portable --path "$tmp/portable" --db missing --data "$tmp/missing" --influx-inspect "$inspect"; then

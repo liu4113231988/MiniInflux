@@ -177,7 +177,7 @@ public class TsdbEngine : IDisposable
             maxWriteBytesPerSecond: compactionMaxWriteBytesPerSecond,
             inFlightFlushMinTs: GetInFlightFlushMinTs,
             beginPublish: () => _segmentPublication.Publish(),
-            segmentsPublished: InvalidateSegmentMetadataIndex);
+            segmentsReplaced: InvalidateCompactedSegments);
         _maintenanceIntervals = (rpCheckIntervalMs, compactionIntervalMs, flushIntervalMs);
         if (!deferMaintenance) StartMaintenance();
     }
@@ -2783,6 +2783,31 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
             var segments = _segmentMetadataBySeries.GetOrAdd((dbRp, key.Measurement, key.TagsCanonical),
                 static _ => new(concurrencyLevel: 1, capacity: 1, comparer: StringComparer.OrdinalIgnoreCase));
             segments[path] = new IndexedSegmentMetadata(group, usedFooter);
+        }
+    }
+
+    // Publication holds the exclusive segment gate. Only replaced immutable segments are
+    // removed; other RPs and the surviving metadata in this RP remain warm. The affected RP
+    // is marked incomplete so a later full enumeration discovers all new output files.
+    private void InvalidateCompactedSegments(string db, string rp, IReadOnlyList<string> sources)
+    {
+        var dbRp = K(db, rp);
+        _segmentMetadataIndexReady.TryRemove(dbRp, out _);
+        foreach (var path in sources)
+        {
+            if (_segmentMetadataCache.TryRemove(path, out var cached))
+            {
+                foreach (var meta in cached.Metas)
+                    if (_segmentMetadataBySeries.TryGetValue((dbRp, meta.Measurement, meta.TagsCanonical), out var segments))
+                        segments.TryRemove(path, out _);
+            }
+            else
+            {
+                // A metadata index can be populated before the corresponding cache entry is
+                // published. Remove any remaining references without discarding unrelated RPs.
+                foreach (var entry in _segmentMetadataBySeries)
+                    if (entry.Key.DbRp == dbRp) entry.Value.TryRemove(path, out _);
+            }
         }
     }
 

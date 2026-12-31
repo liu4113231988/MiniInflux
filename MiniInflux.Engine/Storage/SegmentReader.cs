@@ -169,11 +169,30 @@ public static class SegmentReader
     private static readonly object s_offsetLock = new();
     private static readonly Dictionary<string, OffsetIndex> s_offsets = new(StringComparer.Ordinal);
     private static long s_offsetBytes;
-    private sealed record OffsetIndex(long Length, DateTime Modified, long Bytes, List<OfflineBlock>? Blocks);
+    private sealed record OffsetIndex(long Length, DateTime Modified, long Bytes, List<OfflineBlock>? Blocks,
+        Dictionary<(string Measurement, string Tags), List<OfflineBlock>>? BySeries)
+    {
+        public IEnumerable<OfflineBlock> Select(string? measurement, HashSet<string>? tags)
+        {
+            if (measurement == null || tags == null || BySeries == null || tags.Count > 32)
+                return Blocks!;
+            if (tags.Count == 1)
+                return BySeries.TryGetValue((measurement, tags.First()), out var entries) ? entries : [];
+            // Preserve physical block order across series: callers relying on precedence see
+            // the exact same subsequence as the sequential decoder.
+            return tags.SelectMany(t => BySeries.TryGetValue((measurement, t), out var entries) ? entries : [])
+                .OrderBy(b => b.Ordinal);
+        }
+    }
 
     private static OffsetIndex? TryGetOffsetIndex(string path)
     {
-        if (!Path.GetFileName(path).StartsWith("l2-", StringComparison.Ordinal)) return null;
+        // L1 files are immutable too. They often remain below the next compaction
+        // count threshold, so a selective historical query should not read their entire
+        // payload repeatedly merely because they have not reached L2.
+        var name = Path.GetFileName(path);
+        if (!name.StartsWith("l1-", StringComparison.OrdinalIgnoreCase) &&
+            !name.StartsWith("l2-", StringComparison.OrdinalIgnoreCase)) return null;
         var info = new FileInfo(path);
         if (info.Length < 2L * 1024 * 1024) return null;
         lock (s_offsetLock)
@@ -194,14 +213,26 @@ public static class SegmentReader
                 foreach (var block in ScanOfflineBlocks(path))
                 {
                     var m = block.Meta;
-                    bytes += 256L + 2L * (m.Measurement.Length + m.TagsCanonical.Length + m.Field.Length);
+                    // Include the series lookup/list overhead in the existing memory budget.
+                    bytes += 384L + 2L * (m.Measurement.Length + m.TagsCanonical.Length + m.Field.Length);
                     if (bytes > OffsetEntryBudget) { blocks = null; break; }
                     blocks.Add(block);
                 }
             }
         }
 
-        var next = new OffsetIndex(info.Length, info.LastWriteTimeUtc, blocks == null ? 128 : bytes, blocks);
+        Dictionary<(string Measurement, string Tags), List<OfflineBlock>>? bySeries = null;
+        if (blocks != null)
+        {
+            bySeries = [];
+            foreach (var block in blocks)
+            {
+                var key = (block.Meta.Measurement, block.Meta.TagsCanonical);
+                if (!bySeries.TryGetValue(key, out var group)) bySeries[key] = group = [];
+                group.Add(block);
+            }
+        }
+        var next = new OffsetIndex(info.Length, info.LastWriteTimeUtc, blocks == null ? 128 : bytes, blocks, bySeries);
         lock (s_offsetLock)
         {
             if (s_offsets.Remove(path, out var old)) s_offsetBytes -= old.Bytes;
@@ -221,6 +252,10 @@ public static class SegmentReader
         string? measurement, long? min, long? max, HashSet<string>? tags)
     {
         if (min == null && max == null && tags == null) return null;
+        // L1 is eligible only for selectively addressed series. A broad sequential scan
+        // benefits more from larger buffers than one random seek per column.
+        if (Path.GetFileName(path).StartsWith("l1-", StringComparison.OrdinalIgnoreCase) &&
+            (measurement == null || tags == null || tags.Count > 32)) return null;
         try
         {
             var index = TryGetOffsetIndex(path);
@@ -229,7 +264,7 @@ public static class SegmentReader
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete, 16 * 1024, FileOptions.RandomAccess);
             using var reader = new BinaryReader(file, Encoding.UTF8);
-            foreach (var block in index.Blocks)
+            foreach (var block in index.Select(measurement, tags))
             {
                 var m = block.Meta;
                 if (!ShouldReadColumn(fields, measurement, min, max, tags, m.Measurement, m.TagsCanonical, m.Field,
@@ -455,6 +490,39 @@ public static class SegmentReader
         long? maxTimeNs,
         HashSet<string>? allowedTagsCanonical)
     {
+        // Broad COUNT windows touch thousands of columns and are better served by
+        // the existing sequential timestamp scan (large buffers, fewer random reads).
+        if (measurement != null && allowedTagsCanonical is { Count: > 0 and <= 32 })
+        {
+            try
+            {
+                var index = TryGetOffsetIndex(path);
+                if (index?.Blocks != null)
+                {
+                    var indexed = new List<SegmentTimestampColumn>();
+                    using var file = new FileStream(path, FileMode.Open, FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete, 16 * 1024, FileOptions.RandomAccess);
+                    using var reader = new BinaryReader(file, Encoding.UTF8);
+                    foreach (var block in index.Select(measurement, allowedTagsCanonical))
+                    {
+                        var meta = block.Meta;
+                        if (!ShouldReadColumn(requestedFields, measurement, minTimeNs, maxTimeNs,
+                            allowedTagsCanonical, meta.Measurement, meta.TagsCanonical, meta.Field, meta.MinTime, meta.MaxTime))
+                            continue;
+                        file.Position = block.PayloadOffset;
+                        indexed.Add(ReadTimestampBody(reader, file, 4, path, index.Length, block.Ordinal,
+                            meta.Measurement, meta.TagsCanonical, meta.Field, meta.Kind,
+                            meta.MinTime, meta.MaxTime, minTimeNs, maxTimeNs));
+                    }
+                    return indexed;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException)
+            {
+                QuarantineIfStructural(path, ex);
+                throw;
+            }
+        }
         var result = new List<SegmentTimestampColumn>();
         using var ms = OpenSegmentForSequentialRead(path, out var dataLength, out var fileLength);
         using var br = new BinaryReader(ms, Encoding.UTF8);
@@ -479,36 +547,61 @@ public static class SegmentReader
                 continue;
             }
 
-            var codecs = ReadCodecInfo(version, br);
-            var (cachedTimestamps, _) = GetCachedColumn(path, fileLength, i);
-
-            var tl = br.ReadInt32();
-            byte[]? tb = null;
-            if (cachedTimestamps != null) SkipBytes(ms, tl);
-            else tb = br.ReadBytes(tl);
-            // Skip value block instead of decoding it.
-            var vl = br.ReadInt32(); SkipBytes(ms, vl);
-            // Skip stats block if present.
-            if (version >= 2) SkipBytes(ms, 28); // 3 doubles + 1 int
-
-            var timestamps = cachedTimestamps
-                ?? CompressionCodec.DecodeTimestamps(codecs.TimestampCodec, codecs.TimestampCompression, tb!);
-            if (tb != null)
-                CacheColumn(path, fileLength, i, timestamps, values: null);
-
-            // The column-level predicate only skips columns that are entirely outside the window;
-            // a column that straddles the window must still have its timestamps trimmed or callers
-            // (for example retention-aware counts) would see points outside the requested range.
-            if (minTimeNs.HasValue || maxTimeNs.HasValue)
-            {
-                var lo = minTimeNs ?? long.MinValue;
-                var hi = maxTimeNs ?? long.MaxValue;
-                timestamps = timestamps.FindAll(ts => ts >= lo && ts <= hi);
-            }
-
-            result.Add(new SegmentTimestampColumn(m, tags, f, k, min, max, timestamps));
+            result.Add(ReadTimestampBody(br, ms, version, path, fileLength, i, m, tags, f, k,
+                min, max, minTimeNs, maxTimeNs));
         }
         return result;
+    }
+
+    private static SegmentTimestampColumn ReadTimestampBody(BinaryReader br, Stream stream, byte version,
+        string path, long length, int ordinal, string measurement, string tags, string field,
+        FieldKind kind, long min, long max, long? minTimeNs, long? maxTimeNs)
+    {
+        var codecs = ReadCodecInfo(version, br);
+        var (cached, _) = GetCachedColumn(path, length, ordinal);
+        var tl = br.ReadInt32();
+        byte[]? payload = null;
+        if (cached != null) SkipBytes(stream, tl);
+        else payload = br.ReadBytes(tl);
+        var vl = br.ReadInt32();
+        SkipBytes(stream, vl);
+        if (version >= 2) SkipBytes(stream, 28);
+        var timestamps = cached ?? CompressionCodec.DecodeTimestamps(codecs.TimestampCodec,
+            codecs.TimestampCompression, payload!);
+        if (payload != null) CacheColumn(path, length, ordinal, timestamps, values: null);
+        // Bounds must also be honored inside a partially overlapping column.
+        if (minTimeNs.HasValue || maxTimeNs.HasValue)
+        {
+            var lo = minTimeNs ?? long.MinValue;
+            var hi = maxTimeNs ?? long.MaxValue;
+            if (lo > min || hi < max)
+            {
+                // Current segment writers emit sorted timestamps. Use bounds instead of
+                // visiting every decoded timestamp for small windows, especially COUNT over
+                // thousands of series. Older formats retain the established linear filter.
+                if (version == 4)
+                {
+                    var first = TimestampBound(timestamps, lo, upper: false);
+                    var end = TimestampBound(timestamps, hi, upper: true);
+                    timestamps = end > first ? timestamps.GetRange(first, end - first) : [];
+                }
+                else timestamps = timestamps.FindAll(ts => ts >= lo && ts <= hi);
+            }
+        }
+        return new SegmentTimestampColumn(measurement, tags, field, kind, min, max, timestamps);
+    }
+
+    private static int TimestampBound(List<long> timestamps, long value, bool upper)
+    {
+        int left = 0, right = timestamps.Count;
+        while (left < right)
+        {
+            var middle = left + ((right - left) >> 1);
+            var timestamp = timestamps[middle];
+            if (timestamp < value || (upper && timestamp == value)) left = middle + 1;
+            else right = middle;
+        }
+        return left;
     }
 
     public static List<SegmentColumnMeta> ReadMetadata(string path)
