@@ -84,6 +84,39 @@ public sealed class ProjectedColumnQueryTests : IDisposable
     }
 
     [Fact]
+    public async Task ExplainAnalyze_ReportsRequestLocalProjectionPhases()
+    {
+        using var disk = Engine("profile");
+        await disk.WriteAsync("db", "autogen", Enumerable.Range(1, 80)
+            .SelectMany(i => new[] { P("a", i, i), P("b", i, -i) }).ToList());
+        disk.FlushAll();
+        const string sql = "SELECT sum(value),count(value) FROM cpu GROUP BY time(10ns),site";
+        Dictionary<string, object?> Rows(string command)
+        {
+            var response = Q(disk, command).Response.Results[0];
+            Assert.Null(response.Error);
+            return Assert.Single(response.Series!).Values.ToDictionary(row => (string)row[0]!, row => row[1]);
+        }
+
+        var plans = await Task.WhenAll(Enumerable.Range(0, 4)
+            .Select(_ => Task.Run(() => Rows("EXPLAIN ANALYZE " + sql))));
+        foreach (var plan in plans)
+        {
+            Assert.Equal(true, plan["used_projected_column_scan"]);
+            Assert.Equal(1L, plan["projected_read_calls"]);
+            Assert.Equal(1L, plan["projected_aggregate_calls"]);
+            Assert.True((long)plan["column_decode_calls"]! > 0);
+            Assert.True((double)plan["projected_read_ms"]! >= 0);
+            Assert.True((double)plan["column_decode_ms"]! >= 0);
+        }
+
+        var explain = Rows("EXPLAIN " + sql);
+        Assert.False(explain.ContainsKey("projected_read_ms"));
+        Assert.Equal(0L, explain["scanned_points"]);
+        Assert.Null(Q(disk, sql).Response.Results[0].Error);
+    }
+
+    [Fact]
     public async Task OverlappingAndBufferedWrites_UseMergeAndPreserveLatestValue()
     {
         using var disk = Engine("disk");

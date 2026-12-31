@@ -64,6 +64,13 @@ wait_probe "$name"
 url="http://$(docker port "$name" 8086/tcp)"
 expect_point
 
+echo "Checking Native AOT EXPLAIN ANALYZE diagnostics"
+query 'EXPLAIN ANALYZE SELECT sum(value),count(value) FROM m GROUP BY time(1s),host fill(none)' |
+    jq -e '.results[0].series[0].values | map({key: .[0], value: .[1]}) | from_entries |
+        (has("error") | not) and (.duration_ms >= 0) and
+        (.projected_read_ms >= 0) and (.column_decode_ms >= 0) and
+        (.timestamp_memo_hits >= 0) and (.value_memo_hits >= 0)'
+
 echo "Checking TLS health on a custom port"
 cert_password=$(openssl rand -hex 16)
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \

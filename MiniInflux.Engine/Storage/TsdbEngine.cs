@@ -1514,6 +1514,7 @@ public class TsdbEngine : IDisposable
     internal List<SegmentColumn>? TryReadDisjointFieldColumns(string db, string rp, string measurement,
         string field, long? min, long? max, HashSet<string>? allowedTags, CancellationToken cancellationToken)
     {
+        using var projectionTiming = ReadPhaseProfile.Measure(ReadPhaseProfile.Phase.Projection);
         min = ApplyRetentionMin(db, rp, min);
         using var lease = AcquireSegmentRead(cancellationToken);
         if (_tombstones.HasTombstones(db)) return null;
@@ -1559,44 +1560,47 @@ public class TsdbEngine : IDisposable
                 }
             }
 
-            foreach (var (path, metas) in Candidates())
+            using (ReadPhaseProfile.Measure(ReadPhaseProfile.Phase.Planning))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var matched = false;
-                foreach (var meta in metas)
+                foreach (var (path, metas) in Candidates())
                 {
-                    if (meta.Measurement != measurement || meta.Field != field
-                        || (allowedTags != null && !allowedTags.Contains(meta.TagsCanonical))
-                        || (min.HasValue && meta.MaxTime < min.Value)
-                        || (max.HasValue && meta.MinTime > max.Value))
-                        continue;
-                    // Strings have unbounded payload size, and legacy blocks may not
-                    // have complete metadata. Do not use the eager numeric path.
-                    if (meta.Kind == FieldKind.String || meta.Stats == null) return null;
-                    var blockBytes = 96L * meta.PointCount + 256;
-                    if (blockBytes > budget) return null;
-                    decodedBytes += blockBytes;
-                    // Fully covered blocks cannot be trimmed; reject an oversized
-                    // full scan before decoding. Partial windows are charged for
-                    // their actual retained rows after decoding one block at a time.
-                    if ((!min.HasValue || min.Value <= meta.MinTime)
-                        && (!max.HasValue || max.Value >= meta.MaxTime))
-                        estimatedBytes += blockBytes;
-                    if (estimatedBytes > budget) return null;
-                    ranges.Add(meta);
-                    matched = true;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var matched = false;
+                    foreach (var meta in metas)
+                    {
+                        if (meta.Measurement != measurement || meta.Field != field
+                            || (allowedTags != null && !allowedTags.Contains(meta.TagsCanonical))
+                            || (min.HasValue && meta.MaxTime < min.Value)
+                            || (max.HasValue && meta.MinTime > max.Value))
+                            continue;
+                        // Strings have unbounded payload size, and legacy blocks may not
+                        // have complete metadata. Do not use the eager numeric path.
+                        if (meta.Kind == FieldKind.String || meta.Stats == null) return null;
+                        var blockBytes = 96L * meta.PointCount + 256;
+                        if (blockBytes > budget) return null;
+                        decodedBytes += blockBytes;
+                        // Fully covered blocks cannot be trimmed; reject an oversized
+                        // full scan before decoding. Partial windows are charged for
+                        // their actual retained rows after decoding one block at a time.
+                        if ((!min.HasValue || min.Value <= meta.MinTime)
+                            && (!max.HasValue || max.Value >= meta.MaxTime))
+                            estimatedBytes += blockBytes;
+                        if (estimatedBytes > budget) return null;
+                        ranges.Add(meta);
+                        matched = true;
+                    }
+                    if (matched) paths.Add(path);
                 }
-                if (matched) paths.Add(path);
+                ranges.Sort(static (a, b) =>
+                {
+                    var c = string.CompareOrdinal(a.TagsCanonical, b.TagsCanonical);
+                    return c != 0 ? c : a.MinTime.CompareTo(b.MinTime);
+                });
+                for (var i = 1; i < ranges.Count; i++)
+                    if (ranges[i].TagsCanonical == ranges[i - 1].TagsCanonical
+                        && ranges[i].MinTime <= ranges[i - 1].MaxTime)
+                        return null;
             }
-            ranges.Sort(static (a, b) =>
-            {
-                var c = string.CompareOrdinal(a.TagsCanonical, b.TagsCanonical);
-                return c != 0 ? c : a.MinTime.CompareTo(b.MinTime);
-            });
-            for (var i = 1; i < ranges.Count; i++)
-                if (ranges[i].TagsCanonical == ranges[i - 1].TagsCanonical
-                    && ranges[i].MinTime <= ranges[i - 1].MaxTime)
-                    return null;
 
             var fields = new HashSet<string>(StringComparer.Ordinal) { field };
             var columns = new List<SegmentColumn>(ranges.Count);
@@ -1607,7 +1611,7 @@ public class TsdbEngine : IDisposable
                 IEnumerable<SegmentColumn> read = allowedTags is { Count: <= 32 } && decodedBytes <= budget
                     ? ReadSegmentColumns(db, rp, path, fields, measurement, min, max, allowedTags)
                     : SegmentReader.EnumerateProjectedColumns(path, fields, measurement, min, max, allowedTags,
-                        ranges.Count >= 64 ? _readDecodeParallelism : 1, Math.Min(8L << 20, budget / 8), cancellationToken);
+                        ranges.Count >= 64 ? _readDecodeParallelism : 1, ranges.Count >= 64 ? Math.Min(8L << 20, budget / 8) : 0, cancellationToken);
                 foreach (var column in read)
                 {
                     cancellationToken.ThrowIfCancellationRequested();

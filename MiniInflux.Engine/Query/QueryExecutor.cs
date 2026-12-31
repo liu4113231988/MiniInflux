@@ -1649,6 +1649,7 @@ public sealed class QueryExecutor
             }
             if (projected != null)
             {
+                using var phaseTiming = ReadPhaseProfile.Measure(ReadPhaseProfile.Phase.Aggregate);
                 var inputBytes = projected.Sum(c => 96L * c.Timestamps.Count + 256);
                 var stateBytes = 0L;
                 foreach (var partition in projected.GroupBy(c => tagKeys[c.TagsCanonical], StringComparer.Ordinal))
@@ -3764,6 +3765,7 @@ public sealed class QueryExecutor
         var inner = q.ExplainedQuery ?? throw new InvalidOperationException("EXPLAIN query is missing its SELECT statement");
         var innerReport = new QueryExecutionReport();
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        using var phases = q.ExplainAnalyze ? new ReadPhaseProfile() : null;
         if (q.ExplainAnalyze)
         {
             try { Run(e, db, inner, cancellationToken, innerReport); }
@@ -3782,11 +3784,31 @@ public sealed class QueryExecutor
             new() { "used_series_index_pushdown", innerReport.UsedSeriesIndexPushdown },
             new() { "used_aggregate_pushdown", innerReport.UsedAggregatePushdown },
             new() { "used_streaming_raw_select", innerReport.UsedStreamingRawSelect },
+            new() { "used_projected_column_scan", innerReport.UsedProjectedColumnScan },
             new() { "estimated_input_bytes", innerReport.EstimatedInputBytes },
             new() { "estimated_result_bytes", innerReport.EstimatedResultBytes },
             new() { "segment_columns_read", innerReport.SegmentColumnsRead },
             new() { "points_materialized", innerReport.PointsMaterialized },
         };
+        if (phases != null)
+        {
+            foreach (var (phase, name) in new[]
+            {
+                (ReadPhaseProfile.Phase.Projection, "projected_read"),
+                (ReadPhaseProfile.Phase.Planning, "projected_plan"),
+                (ReadPhaseProfile.Phase.OpenSegment, "segment_open"),
+                (ReadPhaseProfile.Phase.VerifyCrc, "crc_verify"),
+                (ReadPhaseProfile.Phase.Payload, "column_payload"),
+                (ReadPhaseProfile.Phase.Decode, "column_decode"),
+                (ReadPhaseProfile.Phase.Aggregate, "projected_aggregate")
+            })
+            {
+                rows.Add(new() { name + "_ms", phases.Milliseconds(phase) });
+                rows.Add(new() { name + "_calls", phases.Calls(phase) });
+            }
+            rows.Add(new() { "timestamp_memo_hits", phases.Calls(ReadPhaseProfile.Phase.TimestampMemoHit) });
+            rows.Add(new() { "value_memo_hits", phases.Calls(ReadPhaseProfile.Phase.ValueMemoHit) });
+        }
         if (!string.IsNullOrEmpty(innerReport.Error))
             rows.Add(new() { "error", innerReport.Error });
 

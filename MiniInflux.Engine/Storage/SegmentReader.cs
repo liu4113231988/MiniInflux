@@ -325,7 +325,7 @@ public static class SegmentReader
     // selective reads on the indexed random-access route.
     internal static IEnumerable<SegmentColumn> EnumerateSegmentColumnsSequential(string path,
         HashSet<string>? requestedFields, string? measurement, long? minTimeNs, long? maxTimeNs,
-        HashSet<string>? allowedTagsCanonical)
+        HashSet<string>? allowedTagsCanonical, ProjectedDecodeMemo? memo = null)
     {
         using var ms = OpenSegmentForSequentialRead(path, out var dataLength, out var fileLength);
         using var br = new BinaryReader(ms, Encoding.UTF8);
@@ -350,7 +350,7 @@ public static class SegmentReader
                 continue;
             }
 
-            yield return ReadColumnBody(br, ms, version, path, fileLength, i, m, tags, f, k, min, max, pointCount);
+            yield return ReadColumnBody(br, ms, version, path, fileLength, i, m, tags, f, k, min, max, pointCount, memo);
         }
     }
 
@@ -477,12 +477,17 @@ public static class SegmentReader
         HashSet<string>? requestedFields, string measurement, long? minTimeNs, long? maxTimeNs,
         HashSet<string>? allowedTagsCanonical, int workers, long scratchBudget, CancellationToken cancellationToken)
     {
+        // Dedicate at most a quarter of the existing temporary allowance
+        // to exact payload reuse. Small/selective calls need no memo.
+        var memoBudget = scratchBudget >= 256 * 1024 ? Math.Min(2L << 20, scratchBudget / 4) : 0;
+        var memo = memoBudget > 0 ? new ProjectedDecodeMemo(memoBudget) : null;
+        scratchBudget -= memoBudget;
         workers = Math.Min(workers, Environment.ProcessorCount);
         if (workers <= 1 || scratchBudget < 256 * 1024 ||
             Interlocked.CompareExchange(ref s_parallelColumnReader, 1, 0) != 0)
         {
             foreach (var column in EnumerateSegmentColumnsSequential(path, requestedFields, measurement,
-                         minTimeNs, maxTimeNs, allowedTagsCanonical))
+                         minTimeNs, maxTimeNs, allowedTagsCanonical, memo))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 yield return column;
@@ -519,7 +524,7 @@ public static class SegmentReader
                 if (batch.Count > 0 && (serial || batch.Count >= ParallelColumnBatch ||
                     batchBytes + estimated > scratchBudget))
                 {
-                    foreach (var column in DecodeColumnBatch(path, batch, workers, cancellationToken))
+                    foreach (var column in DecodeColumnBatch(path, batch, workers, cancellationToken, memo))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         yield return column;
@@ -533,14 +538,14 @@ public static class SegmentReader
                 // Warm cached blocks should not incur dispatch/queue overhead.
                 if (serial || (batch.Count == 0 && pending.IsCached))
                 {
-                    yield return DecodeColumn(pending);
+                    yield return DecodeColumn(pending, memo);
                     continue;
                 }
                 batch.Add(pending);
                 batchBytes += estimated;
             }
             if (batch.Count != 0)
-                foreach (var column in DecodeColumnBatch(path, batch, workers, cancellationToken))
+                foreach (var column in DecodeColumnBatch(path, batch, workers, cancellationToken, memo))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     yield return column;
@@ -550,7 +555,7 @@ public static class SegmentReader
     }
 
     private static SegmentColumn[] DecodeColumnBatch(string path, List<PendingColumn> batch,
-        int workers, CancellationToken cancellationToken)
+        int workers, CancellationToken cancellationToken, ProjectedDecodeMemo? memo)
     {
         var result = new SegmentColumn[batch.Count];
         try
@@ -563,14 +568,14 @@ public static class SegmentReader
                 Parallel.For(0, batch.Count, new ParallelOptions
                 {
                     MaxDegreeOfParallelism = workers, CancellationToken = cancellationToken
-                }, i => result[i] = DecodeColumn(batch[i]));
+                }, i => result[i] = DecodeColumn(batch[i], memo));
             }
             else
             {
                 for (var i = 0; i < batch.Count; i++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    result[i] = DecodeColumn(batch[i]);
+                    result[i] = DecodeColumn(batch[i], memo);
                 }
             }
             return result;
@@ -607,13 +612,14 @@ public static class SegmentReader
     /// <summary>Shared read and decode used by both sequential and batched queries.</summary>
     private static SegmentColumn ReadColumnBody(
         BinaryReader br, Stream ms, byte version, string path, long fileLength, int ordinal,
-        string m, string tags, string f, FieldKind k, long min, long max, int pointCount) =>
-        DecodeColumn(ReadPendingColumn(br, ms, version, path, fileLength, ordinal, m, tags, f, k, min, max, pointCount));
+        string m, string tags, string f, FieldKind k, long min, long max, int pointCount, ProjectedDecodeMemo? memo = null) =>
+        DecodeColumn(ReadPendingColumn(br, ms, version, path, fileLength, ordinal, m, tags, f, k, min, max, pointCount), memo);
 
     private static PendingColumn ReadPendingColumn(
         BinaryReader br, Stream ms, byte version, string path, long fileLength, int ordinal,
         string m, string tags, string f, FieldKind k, long min, long max, int pointCount)
     {
+        using var phaseTiming = ReadPhaseProfile.Measure(ReadPhaseProfile.Phase.Payload);
         if (version == 4 && pointCount <= 0) throw new InvalidDataException("invalid column point count");
         var codecs = ReadCodecInfo(version, br);
         var (cachedTimestamps, cachedValues) = GetCachedColumn(path, fileLength, ordinal);
@@ -643,8 +649,9 @@ public static class SegmentReader
             stats, cachedTimestamps, cachedValues, tb, vb);
     }
 
-    private static SegmentColumn DecodeColumn(in PendingColumn column)
+    private static SegmentColumn DecodeColumn(in PendingColumn column, ProjectedDecodeMemo? memo = null)
     {
+        using var phaseTiming = ReadPhaseProfile.Measure(ReadPhaseProfile.Phase.Decode);
         if (column.IsCached)
             return Finish(column, column.CachedTimestamps!, column.CachedValues!);
 
@@ -655,10 +662,12 @@ public static class SegmentReader
             // decoded result instead of repeating CPU work and allocations.
             var (cachedTimestamps, cachedValues) = GetCachedColumn(column.Path, column.FileLength, column.Ordinal);
             var timestamps = cachedTimestamps ?? column.CachedTimestamps ?? (column.Version == 4
-                ? CompressionCodec.DecodeTimestamps(column.TimestampCodec, column.TimestampCompression, column.TimestampPayload!, column.PointCount)
+                ? (memo?.Timestamps(column.TimestampCodec, column.TimestampCompression, column.TimestampPayload!, column.PointCount)
+                    ?? CompressionCodec.DecodeTimestamps(column.TimestampCodec, column.TimestampCompression, column.TimestampPayload!, column.PointCount))
                 : CompressionCodec.DecodeTimestamps(column.TimestampCodec, column.TimestampCompression, column.TimestampPayload!));
             var values = cachedValues ?? column.CachedValues ?? (column.Version == 4
-                ? CompressionCodec.DecodeValues(column.Kind, column.ValueCodec, column.ValueCompression, column.ValuePayload!, column.PointCount)
+                ? (memo?.Values(column.Kind, column.ValueCodec, column.ValueCompression, column.ValuePayload!, column.PointCount)
+                    ?? CompressionCodec.DecodeValues(column.Kind, column.ValueCodec, column.ValueCompression, column.ValuePayload!, column.PointCount))
                 : CompressionCodec.DecodeValues(column.Kind, column.ValueCodec, column.ValueCompression, column.ValuePayload!));
             var result = Finish(column, timestamps, values);
             if (cachedTimestamps == null || cachedValues == null)
@@ -1051,6 +1060,7 @@ public static class SegmentReader
 
     private static Stream OpenSegmentChecked(string path, out long dataLength, out long fileLength)
     {
+        using var phaseTiming = ReadPhaseProfile.Measure(ReadPhaseProfile.Phase.OpenSegment);
         var info = new FileInfo(path);
         fileLength = info.Length;
         if (fileLength < 8) throw new InvalidDataException("segment file too small");
@@ -1071,6 +1081,7 @@ public static class SegmentReader
         if (!(s_crcVerified.TryGetValue(path, out var stamp)
               && stamp.Length == allBytes.Length && stamp.LastWriteUtc == info.LastWriteTimeUtc))
         {
+            using var crcTiming = ReadPhaseProfile.Measure(ReadPhaseProfile.Phase.VerifyCrc);
             var storedCrc = BitConverter.ToUInt32(allBytes, (int)dataLength);
             if (storedCrc != Crc32.Compute(allBytes.AsSpan(0, (int)dataLength)))
                 throw new InvalidDataException("segment CRC mismatch");
@@ -1096,6 +1107,7 @@ public static class SegmentReader
             if (s_crcVerified.TryGetValue(path, out stamp)
                 && stamp.Length == fileLength && stamp.LastWriteUtc == info.LastWriteTimeUtc)
                 return;
+            using var crcTiming = ReadPhaseProfile.Measure(ReadPhaseProfile.Phase.VerifyCrc);
             var dataLength = fileLength - 4;
             var crc = IncrementalCrc32.Create();
             var buffer = new byte[StreamingBufferBytes];
