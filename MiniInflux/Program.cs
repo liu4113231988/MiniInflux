@@ -132,7 +132,8 @@ var engine = new TsdbEngine(
     logger: runtimeLogger,
     walSyncOnWrite: options.Wal.SyncOnWrite,
     deferMaintenance: true,
-    compactionBlockPoints: options.Storage.CompactionBlockPoints);
+    compactionBlockPoints: options.Storage.CompactionBlockPoints,
+    readDecodeParallelism: options.Storage.ReadDecodeParallelism);
 
 builder.Services.AddSingleton(engine);
 var writeQueue = new WriteQueue(engine, options.Write.QueueCapacity, options.Write.BatchSize,

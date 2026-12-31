@@ -86,6 +86,15 @@ public static class SegmentReader
     // files are immutable, so decoded blocks can be shared safely. Bounded by a byte budget with
     // LRU eviction.
     private const long MaxDecodedBlockCacheBytes = 128L * 1024 * 1024;
+    // Bounded striped locks coordinate cold misses without retaining one
+    // lock object per historical file/block. Different files and columns
+    // remain independent; identical concurrent requests decode once.
+    private static readonly object[] s_columnDecodeLocks = Enumerable.Range(0, 256).Select(_ => new object()).ToArray();
+    private static readonly object[] s_crcReadLocks = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
+
+    private static object ColumnDecodeLock(string path, long length, int ordinal) =>
+        s_columnDecodeLocks[(uint)HashCode.Combine(StringComparer.Ordinal.GetHashCode(path), length, ordinal) % (uint)s_columnDecodeLocks.Length];
+
     private static readonly object s_blockCacheLock = new();
     private static readonly Dictionary<(string Path, long Length, int Ordinal), LinkedListNode<CachedColumn>> s_blockCache = [];
     private static readonly LinkedList<CachedColumn> s_blockLru = new();
@@ -274,7 +283,7 @@ public static class SegmentReader
                         m.MinTime, m.MaxTime)) continue;
                 file.Position = block.PayloadOffset;
                 result.Add(ReadColumnBody(reader, file, 4, path, index.Length, block.Ordinal,
-                    m.Measurement, m.TagsCanonical, m.Field, m.Kind, m.MinTime, m.MaxTime));
+                    m.Measurement, m.TagsCanonical, m.Field, m.Kind, m.MinTime, m.MaxTime, m.PointCount));
             }
             return result;
         }
@@ -332,7 +341,7 @@ public static class SegmentReader
             var m = ReadString(br); var tags = ReadString(br); var f = ReadString(br);
             var k = (FieldKind)br.ReadByte();
             var min = br.ReadInt64(); var max = br.ReadInt64();
-            br.ReadInt32(); // point count (unused)
+            var pointCount = br.ReadInt32();
 
             // Projection and predicate pushdown: skip reading compressed data for irrelevant columns.
             if (!ShouldReadColumn(requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical, m, tags, f, min, max))
@@ -341,7 +350,7 @@ public static class SegmentReader
                 continue;
             }
 
-            yield return ReadColumnBody(br, ms, version, path, fileLength, i, m, tags, f, k, min, max);
+            yield return ReadColumnBody(br, ms, version, path, fileLength, i, m, tags, f, k, min, max, pointCount);
         }
     }
 
@@ -366,7 +375,7 @@ public static class SegmentReader
             var m = ReadString(br); var tags = ReadString(br); var f = ReadString(br);
             var k = (FieldKind)br.ReadByte();
             var min = br.ReadInt64(); var max = br.ReadInt64();
-            br.ReadInt32(); // point count (unused)
+            var pointCount = br.ReadInt32();
 
             if (!columnSelector(m, tags, f))
             {
@@ -374,7 +383,7 @@ public static class SegmentReader
                 continue;
             }
 
-            result.Add(ReadColumnBody(br, ms, version, path, fileLength, i, m, tags, f, k, min, max));
+            result.Add(ReadColumnBody(br, ms, version, path, fileLength, i, m, tags, f, k, min, max, pointCount));
         }
         return result;
     }
@@ -448,44 +457,223 @@ public static class SegmentReader
         }
         var tb = Payload();
         var vb = Payload();
-        var ts = CompressionCodec.DecodeTimestamps(codecs.TimestampCodec, codecs.TimestampCompression, tb);
-        var vs = CompressionCodec.DecodeValues(kind, codecs.ValueCodec, codecs.ValueCompression, vb);
+        if (points <= 0 || points != block.Meta.PointCount)
+            throw new InvalidDataException($"invalid decoded block point count: {block.Path}");
+        var ts = CompressionCodec.DecodeTimestamps(codecs.TimestampCodec, codecs.TimestampCompression, tb, points);
+        var vs = CompressionCodec.DecodeValues(kind, codecs.ValueCodec, codecs.ValueCompression, vb, points);
         if (ts.Count != points || vs.Count != points || ts[0] != min || ts[^1] != max)
             throw new InvalidDataException($"invalid decoded block: {block.Path}");
         return new SegmentColumn(m, tags, f, kind, min, max, ts, vs);
     }
 
-    /// <summary>Shared decode of one selected column's payload (codecs, blocks, cache, stats).</summary>
+    // The file reader remains sequential. Batches contain only selected
+    // numerical payloads and enough decoded-byte allowance to keep scratch
+    // memory bounded. A process-wide lease prevents simultaneous broad
+    // queries from each spawning a full set of decoding workers.
+    private static int s_parallelColumnReader;
+    private const int ParallelColumnBatch = 64;
+
+    internal static IEnumerable<SegmentColumn> EnumerateProjectedColumns(string path,
+        HashSet<string>? requestedFields, string measurement, long? minTimeNs, long? maxTimeNs,
+        HashSet<string>? allowedTagsCanonical, int workers, long scratchBudget, CancellationToken cancellationToken)
+    {
+        workers = Math.Min(workers, Environment.ProcessorCount);
+        if (workers <= 1 || scratchBudget < 256 * 1024 ||
+            Interlocked.CompareExchange(ref s_parallelColumnReader, 1, 0) != 0)
+        {
+            foreach (var column in EnumerateSegmentColumnsSequential(path, requestedFields, measurement,
+                         minTimeNs, maxTimeNs, allowedTagsCanonical))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                yield return column;
+            }
+            yield break;
+        }
+        try
+        {
+            using var stream = OpenSegmentForSequentialRead(path, out var dataLength, out var fileLength);
+            using var reader = new BinaryReader(stream, Encoding.UTF8);
+            if (reader.ReadUInt32() != Magic) throw new InvalidDataException("invalid segment magic");
+            var (version, count) = ReadVersionAndCount(reader, stream);
+            var batch = new List<PendingColumn>(ParallelColumnBatch);
+            long batchBytes = 0;
+            for (var ordinal = 0; ordinal < count && stream.Position < dataLength; ordinal++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var m = ReadString(reader); var tags = ReadString(reader); var field = ReadString(reader);
+                var kind = (FieldKind)reader.ReadByte();
+                var min = reader.ReadInt64(); var max = reader.ReadInt64();
+                var points = reader.ReadInt32();
+                if (!ShouldReadColumn(requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical,
+                        m, tags, field, min, max))
+                {
+                    SkipColumnPayload(version, reader, stream);
+                    continue;
+                }
+
+                // Conservative estimate includes both compressed/expanded
+                // numeric payload and decoded lists. The caller separately
+                // limits all rows retained for the query.
+                var estimated = 96L * Math.Max(0, points) + 256;
+                var serial = version != 4 || kind == FieldKind.String || points <= 0 || estimated > scratchBudget;
+                if (batch.Count > 0 && (serial || batch.Count >= ParallelColumnBatch ||
+                    batchBytes + estimated > scratchBudget))
+                {
+                    foreach (var column in DecodeColumnBatch(path, batch, workers, cancellationToken))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        yield return column;
+                    }
+                    batch.Clear();
+                    batchBytes = 0;
+                }
+
+                var pending = ReadPendingColumn(reader, stream, version, path, fileLength, ordinal,
+                    m, tags, field, kind, min, max, points);
+                // Warm cached blocks should not incur dispatch/queue overhead.
+                if (serial || (batch.Count == 0 && pending.IsCached))
+                {
+                    yield return DecodeColumn(pending);
+                    continue;
+                }
+                batch.Add(pending);
+                batchBytes += estimated;
+            }
+            if (batch.Count != 0)
+                foreach (var column in DecodeColumnBatch(path, batch, workers, cancellationToken))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    yield return column;
+                }
+        }
+        finally { Volatile.Write(ref s_parallelColumnReader, 0); }
+    }
+
+    private static SegmentColumn[] DecodeColumnBatch(string path, List<PendingColumn> batch,
+        int workers, CancellationToken cancellationToken)
+    {
+        var result = new SegmentColumn[batch.Count];
+        try
+        {
+            var misses = 0;
+            foreach (var pending in batch)
+                if (!pending.IsCached) misses++;
+            if (misses >= 8)
+            {
+                Parallel.For(0, batch.Count, new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = workers, CancellationToken = cancellationToken
+                }, i => result[i] = DecodeColumn(batch[i]));
+            }
+            else
+            {
+                for (var i = 0; i < batch.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    result[i] = DecodeColumn(batch[i]);
+                }
+            }
+            return result;
+        }
+        catch (AggregateException ex)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var causes = ex.Flatten().InnerExceptions;
+            if (causes.Any(e => e is InvalidDataException or EndOfStreamException))
+            {
+                var invalid = new InvalidDataException("invalid parallel column payload", ex);
+                QuarantineIfStructural(path, invalid);
+                throw invalid;
+            }
+            throw;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+            QuarantineIfStructural(path, ex);
+            throw;
+        }
+    }
+
+    private readonly record struct PendingColumn(
+        byte Version, string Path, long FileLength, int Ordinal, string Measurement, string Tags,
+        string Field, FieldKind Kind, long MinTime, long MaxTime, int PointCount,
+        TimestampCodecKind TimestampCodec, BlockCompressionKind TimestampCompression,
+        ValueCodecKind ValueCodec, BlockCompressionKind ValueCompression, BlockStats? Stats,
+        List<long>? CachedTimestamps, List<FieldValue>? CachedValues, byte[]? TimestampPayload, byte[]? ValuePayload)
+    {
+        internal bool IsCached => TimestampPayload == null && ValuePayload == null;
+    }
+
+    /// <summary>Shared read and decode used by both sequential and batched queries.</summary>
     private static SegmentColumn ReadColumnBody(
         BinaryReader br, Stream ms, byte version, string path, long fileLength, int ordinal,
-        string m, string tags, string f, FieldKind k, long min, long max)
+        string m, string tags, string f, FieldKind k, long min, long max, int pointCount) =>
+        DecodeColumn(ReadPendingColumn(br, ms, version, path, fileLength, ordinal, m, tags, f, k, min, max, pointCount));
+
+    private static PendingColumn ReadPendingColumn(
+        BinaryReader br, Stream ms, byte version, string path, long fileLength, int ordinal,
+        string m, string tags, string f, FieldKind k, long min, long max, int pointCount)
     {
+        if (version == 4 && pointCount <= 0) throw new InvalidDataException("invalid column point count");
         var codecs = ReadCodecInfo(version, br);
         var (cachedTimestamps, cachedValues) = GetCachedColumn(path, fileLength, ordinal);
 
-        var tl = br.ReadInt32();
-        byte[]? tb = null;
-        if (cachedTimestamps != null) SkipBytes(ms, tl);
-        else tb = br.ReadBytes(tl);
+        static byte[]? ReadPayload(BinaryReader br, Stream ms, long dataEnd, bool cached)
+        {
+            var length = br.ReadInt32();
+            if (length < 0 || length > dataEnd - ms.Position)
+                throw new InvalidDataException("invalid column payload length");
+            if (cached)
+            {
+                SkipBytes(ms, length);
+                return null;
+            }
+            var bytes = br.ReadBytes(length);
+            if (bytes.Length != length) throw new EndOfStreamException("truncated column payload");
+            return bytes;
+        }
 
-        var vl = br.ReadInt32();
-        byte[]? vb = null;
-        if (cachedValues != null) SkipBytes(ms, vl);
-        else vb = br.ReadBytes(vl);
-
+        var tb = ReadPayload(br, ms, fileLength - 4, cachedTimestamps != null);
+        var vb = ReadPayload(br, ms, fileLength - 4, cachedValues != null);
         BlockStats? stats = null;
         if (version >= 2) { stats = new BlockStats(br.ReadDouble(), br.ReadDouble(), br.ReadDouble(), br.ReadInt32()); }
 
-        var timestamps = cachedTimestamps
-            ?? CompressionCodec.DecodeTimestamps(codecs.TimestampCodec, codecs.TimestampCompression, tb!);
-        var values = cachedValues
-            ?? CompressionCodec.DecodeValues(k, codecs.ValueCodec, codecs.ValueCompression, vb!);
-        if (tb != null || vb != null)
-            CacheColumn(path, fileLength, ordinal, timestamps, values);
+        return new PendingColumn(version, path, fileLength, ordinal, m, tags, f, k, min, max, pointCount,
+            codecs.TimestampCodec, codecs.TimestampCompression, codecs.ValueCodec, codecs.ValueCompression,
+            stats, cachedTimestamps, cachedValues, tb, vb);
+    }
 
-        return new SegmentColumn(m, tags, f, k, min, max,
-            timestamps, values, stats,
-            codecs.TimestampCodec, codecs.ValueCodec, codecs.TimestampCompression, codecs.ValueCompression);
+    private static SegmentColumn DecodeColumn(in PendingColumn column)
+    {
+        if (column.IsCached)
+            return Finish(column, column.CachedTimestamps!, column.CachedValues!);
+
+        lock (ColumnDecodeLock(column.Path, column.FileLength, column.Ordinal))
+        {
+            // Another query may have decoded this immutable block after the
+            // sequential reader queued its compressed payload. Reuse that
+            // decoded result instead of repeating CPU work and allocations.
+            var (cachedTimestamps, cachedValues) = GetCachedColumn(column.Path, column.FileLength, column.Ordinal);
+            var timestamps = cachedTimestamps ?? column.CachedTimestamps ?? (column.Version == 4
+                ? CompressionCodec.DecodeTimestamps(column.TimestampCodec, column.TimestampCompression, column.TimestampPayload!, column.PointCount)
+                : CompressionCodec.DecodeTimestamps(column.TimestampCodec, column.TimestampCompression, column.TimestampPayload!));
+            var values = cachedValues ?? column.CachedValues ?? (column.Version == 4
+                ? CompressionCodec.DecodeValues(column.Kind, column.ValueCodec, column.ValueCompression, column.ValuePayload!, column.PointCount)
+                : CompressionCodec.DecodeValues(column.Kind, column.ValueCodec, column.ValueCompression, column.ValuePayload!));
+            var result = Finish(column, timestamps, values);
+            if (cachedTimestamps == null || cachedValues == null)
+                CacheColumn(column.Path, column.FileLength, column.Ordinal, timestamps, values);
+            return result;
+        }
+
+        static SegmentColumn Finish(in PendingColumn column, List<long> timestamps, List<FieldValue> values)
+        {
+            if (column.Version == 4 && (timestamps.Count != column.PointCount || values.Count != column.PointCount))
+                throw new InvalidDataException("column point count mismatch");
+            return new SegmentColumn(column.Measurement, column.Tags, column.Field, column.Kind, column.MinTime, column.MaxTime,
+                timestamps, values, column.Stats, column.TimestampCodec, column.ValueCodec,
+                column.TimestampCompression, column.ValueCompression);
+        }
     }
 
     /// <summary>
@@ -522,7 +710,7 @@ public static class SegmentReader
                         file.Position = block.PayloadOffset;
                         indexed.Add(ReadTimestampBody(reader, file, 4, path, index.Length, block.Ordinal,
                             meta.Measurement, meta.TagsCanonical, meta.Field, meta.Kind,
-                            meta.MinTime, meta.MaxTime, minTimeNs, maxTimeNs));
+                            meta.MinTime, meta.MaxTime, meta.PointCount, minTimeNs, maxTimeNs));
                     }
                     return indexed;
                 }
@@ -548,7 +736,7 @@ public static class SegmentReader
             var m = ReadString(br); var tags = ReadString(br); var f = ReadString(br);
             var k = (FieldKind)br.ReadByte();
             var min = br.ReadInt64(); var max = br.ReadInt64();
-            br.ReadInt32(); // point count (unused)
+            var pointCount = br.ReadInt32();
 
             // Projection and predicate pushdown: skip reading compressed data for irrelevant columns.
             if (!ShouldReadColumn(requestedFields, measurement, minTimeNs, maxTimeNs, allowedTagsCanonical, m, tags, f, min, max))
@@ -558,15 +746,16 @@ public static class SegmentReader
             }
 
             result.Add(ReadTimestampBody(br, ms, version, path, fileLength, i, m, tags, f, k,
-                min, max, minTimeNs, maxTimeNs));
+                min, max, pointCount, minTimeNs, maxTimeNs));
         }
         return result;
     }
 
     private static SegmentTimestampColumn ReadTimestampBody(BinaryReader br, Stream stream, byte version,
         string path, long length, int ordinal, string measurement, string tags, string field,
-        FieldKind kind, long min, long max, long? minTimeNs, long? maxTimeNs)
+        FieldKind kind, long min, long max, int pointCount, long? minTimeNs, long? maxTimeNs)
     {
+        if (version == 4 && pointCount <= 0) throw new InvalidDataException("invalid timestamp point count");
         var codecs = ReadCodecInfo(version, br);
         var (cached, _) = GetCachedColumn(path, length, ordinal);
         var tl = br.ReadInt32();
@@ -576,9 +765,23 @@ public static class SegmentReader
         var vl = br.ReadInt32();
         SkipBytes(stream, vl);
         if (version >= 2) SkipBytes(stream, 28);
-        var timestamps = cached ?? CompressionCodec.DecodeTimestamps(codecs.TimestampCodec,
-            codecs.TimestampCompression, payload!);
-        if (payload != null) CacheColumn(path, length, ordinal, timestamps, values: null);
+        List<long> timestamps;
+        if (cached != null) timestamps = cached;
+        else
+        {
+            lock (ColumnDecodeLock(path, length, ordinal))
+            {
+                var (existing, _) = GetCachedColumn(path, length, ordinal);
+                timestamps = existing ?? (version == 4
+                    ? CompressionCodec.DecodeTimestamps(codecs.TimestampCodec, codecs.TimestampCompression, payload!, pointCount)
+                    : CompressionCodec.DecodeTimestamps(codecs.TimestampCodec, codecs.TimestampCompression, payload!));
+                if (version == 4 && timestamps.Count != pointCount)
+                    throw new InvalidDataException("timestamp point count mismatch");
+                if (existing == null) CacheColumn(path, length, ordinal, timestamps, values: null);
+            }
+        }
+        if (version == 4 && timestamps.Count != pointCount)
+            throw new InvalidDataException("timestamp point count mismatch");
         // Bounds must also be honored inside a partially overlapping column.
         if (minTimeNs.HasValue || maxTimeNs.HasValue)
         {
@@ -887,28 +1090,35 @@ public static class SegmentReader
             && stamp.Length == fileLength && stamp.LastWriteUtc == info.LastWriteTimeUtc)
             return;
 
-        var dataLength = fileLength - 4;
-        var crc = IncrementalCrc32.Create();
-        var buffer = new byte[StreamingBufferBytes];
-        uint storedCrc;
-        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete, StreamingBufferBytes, FileOptions.SequentialScan))
+        var gate = s_crcReadLocks[(uint)StringComparer.Ordinal.GetHashCode(path) % (uint)s_crcReadLocks.Length];
+        lock (gate)
         {
-            long remaining = dataLength;
-            while (remaining > 0)
+            if (s_crcVerified.TryGetValue(path, out stamp)
+                && stamp.Length == fileLength && stamp.LastWriteUtc == info.LastWriteTimeUtc)
+                return;
+            var dataLength = fileLength - 4;
+            var crc = IncrementalCrc32.Create();
+            var buffer = new byte[StreamingBufferBytes];
+            uint storedCrc;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, StreamingBufferBytes, FileOptions.SequentialScan))
             {
-                var chunk = (int)Math.Min(buffer.Length, remaining);
-                stream.ReadExactly(buffer, 0, chunk);
-                crc.Append(buffer.AsSpan(0, chunk));
-                remaining -= chunk;
+                long remaining = dataLength;
+                while (remaining > 0)
+                {
+                    var chunk = (int)Math.Min(buffer.Length, remaining);
+                    stream.ReadExactly(buffer, 0, chunk);
+                    crc.Append(buffer.AsSpan(0, chunk));
+                    remaining -= chunk;
+                }
+                stream.ReadExactly(buffer, 0, 4);
+                storedCrc = BitConverter.ToUInt32(buffer, 0);
             }
-            stream.ReadExactly(buffer, 0, 4);
-            storedCrc = BitConverter.ToUInt32(buffer, 0);
-        }
 
-        if (storedCrc != crc.GetResult())
-            throw new InvalidDataException("segment CRC mismatch");
-        RememberCrcVerified(path, fileLength, info.LastWriteTimeUtc);
+            if (storedCrc != crc.GetResult())
+                throw new InvalidDataException("segment CRC mismatch");
+            RememberCrcVerified(path, fileLength, info.LastWriteTimeUtc);
+        }
     }
 
     /// <summary>

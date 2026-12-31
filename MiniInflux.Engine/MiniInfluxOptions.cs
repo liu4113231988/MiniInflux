@@ -102,6 +102,7 @@ public sealed class MiniInfluxOptions
                 MinFreeDiskBytes = Math.Max(0, ReadLong(config, 1L * 1024 * 1024 * 1024, "Storage:MinFreeDiskBytes")),
                 FlushColdDurationMs = ReadInt(config, 600_000, "Storage:FlushColdDurationMs"),
                 CompactionBlockPoints = ReadInt(config, 8192, "Storage:CompactionBlockPoints"),
+                ReadDecodeParallelism = ReadInt(config, 1, "Storage:ReadDecodeParallelism"),
                 CompactionTargetBytes = ReadLong(config, 512L * 1024 * 1024, "Storage:CompactionTargetBytes"),
                 MaxSegmentFileBytes = ReadLong(config, 512L * 1024 * 1024, "Storage:MaxSegmentFileBytes"),
             MinSegmentFileBytes = ReadLong(config, 0L, "Storage:MinSegmentFileBytes"),
@@ -308,6 +309,9 @@ public sealed class StorageOptions
     /// <summary>Maximum samples per merged historical field block (256..8192).
     /// Shorter blocks reduce time-window decode amplification, with more metadata.</summary>
     public int CompactionBlockPoints { get; init; } = 8192;
+    /// <summary>Maximum workers for one broad projected numeric decode (1..8, 1 disables).
+    /// The process admits at most one parallel column reader at a time.</summary>
+    public int ReadDecodeParallelism { get; init; } = 1;
     /// <summary>Hard cap on a single flushed <c>.seg</c> file's estimated size. FlushLocked splits a
     /// shard's pending points into chunks of at most this many bytes so segment files never exceed
     /// the configured limit; smaller flushes land in one file (compacted later).</summary>

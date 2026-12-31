@@ -210,4 +210,84 @@ public class CompressionCodecTests
         Assert.Equal(ValueCodecKind.Gorilla, block.Codec);
         Assert.Equal(BlockCompressionKind.None, block.Compression);
     }
+    [Theory]
+    [InlineData(ValueCodecKind.Legacy)]
+    [InlineData(ValueCodecKind.Gorilla)]
+    public void NumericBlock_FloatBitPatternsRemainExact(ValueCodecKind codec)
+    {
+        var random = new Random(623);
+        var data = new byte[8];
+        var bits = new List<long> { 0, long.MinValue, 1, -1, 0x7ff8000000000001L,
+            0x7ff0000000000000L, unchecked((long)0xfff0000000000000UL), 0x000fffffffffffffL };
+        for (var i = 0; i < 4096; i++)
+        {
+            random.NextBytes(data);
+            bits.Add(BitConverter.ToInt64(data));
+            if (i % 3 == 0) bits.Add(bits[^1]);
+        }
+        var values = bits.Select(b => FieldValue.FromDouble(BitConverter.Int64BitsToDouble(b))).ToList();
+        foreach (var compression in new[] { BlockCompressionKind.None, BlockCompressionKind.Brotli })
+        {
+            var encoded = CompressionCodec.EncodeValuesBlock(FieldKind.Float, codec, compression, values);
+            var decoded = CompressionCodec.DecodeValues(FieldKind.Float, codec, compression, encoded.Payload, values.Count);
+            Assert.Equal(bits, decoded.Select(v => BitConverter.DoubleToInt64Bits(v.Float)));
+            Assert.Equal(bits, CompressionCodec.DecodeValues(FieldKind.Float, codec, compression, encoded.Payload)
+                .Select(v => BitConverter.DoubleToInt64Bits(v.Float)));
+            Assert.Throws<InvalidDataException>(() => CompressionCodec.DecodeValues(FieldKind.Float, codec,
+                compression, encoded.Payload, values.Count + 1));
+        }
+    }
+
+    [Theory]
+    [InlineData(TimestampCodecKind.DeltaOfDeltaVarint)]
+    [InlineData(TimestampCodecKind.Gorilla)]
+    public void NumericBlock_TimestampDeltasAndInt64BoundariesRemainExact(TimestampCodecKind codec)
+    {
+        var random = new Random(123);
+        var timestamps = new List<long> { long.MinValue, long.MaxValue, -1, 0, 1, long.MinValue + 2 };
+        var changes = new long[] { 0, -63, 64, -255, 256, -2047, 2048, -2048, 2049, long.MinValue, long.MaxValue };
+        long delta = 23;
+        for (var i = 0; i < 4096; i++)
+        {
+            delta = unchecked(delta + changes[random.Next(changes.Length)]);
+            timestamps.Add(unchecked(timestamps[^1] + delta));
+        }
+        var block = CompressionCodec.EncodeTimestampsBlock(codec, timestamps);
+        Assert.Equal(timestamps, CompressionCodec.DecodeTimestamps(codec, block.Compression, block.Payload, timestamps.Count));
+        Assert.Throws<InvalidDataException>(() => CompressionCodec.DecodeTimestamps(codec, block.Compression,
+            block.Payload, timestamps.Count - 1));
+        // Exercise every truncated uncompressed bit window. A prefix may include
+        // padding after the last value, but a shorter payload cannot supply all data.
+        var raw = CompressionCodec.EncodeTimestamps(codec, timestamps);
+        Assert.ThrowsAny<Exception>(() => CompressionCodec.DecodeTimestamps(codec, BlockCompressionKind.None,
+            raw[..^1], timestamps.Count));
+    }
+
+    [Fact]
+    public void NumericBlock_RejectsOversizedVarintAndTruncatedBoolean()
+    {
+        // One float, invalid 10th varint byte (more than 64 bits).
+        byte[] bad = [1, 128, 128, 128, 128, 128, 128, 128, 128, 128, 2];
+        Assert.Throws<InvalidDataException>(() => CompressionCodec.DecodeValues(FieldKind.Float, ValueCodecKind.Legacy,
+            BlockCompressionKind.None, bad, 1));
+        Assert.Throws<InvalidDataException>(() => CompressionCodec.DecodeValues(FieldKind.Boolean, ValueCodecKind.Legacy,
+            BlockCompressionKind.None, [9, 255], 9));
+    }
+
+    [Fact]
+    public void NumericBlock_BrotliDoesNotDecodeBeyondExpectedCount()
+    {
+        // Encoded count may claim a smaller block, but a decompression bomb
+        // cannot expand past the numeric point budget on V4 reads.
+        var compressed = CompressionCodec.EncodeValuesBlock(FieldKind.Integer, ValueCodecKind.Legacy,
+            BlockCompressionKind.Brotli, Enumerable.Range(0, 10000).Select(i => FieldValue.FromInteger(i)).ToArray());
+        Assert.Throws<InvalidDataException>(() => CompressionCodec.DecodeValues(FieldKind.Integer, ValueCodecKind.Legacy,
+            BlockCompressionKind.Brotli, compressed.Payload, 1));
+        var integers = new[] { long.MinValue, long.MaxValue, 9007199254740993L, long.MinValue + 1, -1L, 0L };
+        var block = CompressionCodec.EncodeValuesBlock(FieldKind.Integer, ValueCodecKind.Legacy, BlockCompressionKind.Brotli,
+            integers.Select(FieldValue.FromInteger).ToArray());
+        Assert.Equal(integers, CompressionCodec.DecodeValues(FieldKind.Integer, ValueCodecKind.Legacy,
+            BlockCompressionKind.Brotli, block.Payload, integers.Length).Select(v => v.Integer));
+    }
+
 }

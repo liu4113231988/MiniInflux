@@ -303,6 +303,7 @@ miniinfluxctl import influxdb-portable --path /backups/plant \
     "FlushColdDurationMs": 600000,
     "CompactionTargetBytes": 536870912,
     "CompactionBlockPoints": 8192,
+    "ReadDecodeParallelism": 1,
     "MaxSegmentFileBytes": 536870912,
     "MinSegmentFileBytes": 0,
     "MinSegmentFillRatio": 0.5,
@@ -368,6 +369,7 @@ miniinfluxctl import influxdb-portable --path /backups/plant \
 - `Storage.FlushColdDurationMs`：低于 `FlushThreshold` 的缓冲数据连续无写入多久后生成 segment；默认 10 分钟，期间数据已由 WAL 持久化且查询可见
 - `Storage.CompactionTargetBytes`：分层压缩每批目标大小；默认 512 MiB，用于减少小 segment 数量，并受单个 shard 实际数据量限制
 - `Storage.CompactionBlockPoints`：现代归并后的单字段列块点数上限（256–8192，默认 8192）；读密集、多测点窄时间窗可试 1024 或 2048，以更多块头/索引换取更少无关解码。不主动重写已有段，不改变 WAL 或热写入刷盘策略。
+- `Storage.ReadDecodeParallelism`：宽范围数字单字段投影解码的最大并行工作数（1–8，默认 1 即串行，实际不超过 CPU 核数；4 可作为聚合密集实例的试配值）。顺序读取相关编码块，每批最多 64 个且受 8 MiB 解码临时预算约束；同一进程最多一个查询进入并行区，其他查询继续串行。已缓存的列块直接复用，并发冷读共享解码与 CRC 校验。不会预读整库、增加压缩等级，或修改 v4 段格式。
 - `Wal.Fsync`：是否启用 WAL 定时刷盘（`SyncOnWrite=false` 时生效）。默认写入确认不等待 fsync，进程或系统崩溃可能丢失已确认的写入。
 - `Wal.SyncOnWrite`：启用后，写入队列在确认成功前等待该 WAL 批次执行 `Flush(true)`，代替定时刷盘。建议不接受已确认写入在进程崩溃时丢失的场景设置 `Wal__SyncOnWrite=true`，并对实际卷测试写入延迟和吞吐。该选项不提供副本，也不承诺所有文件系统、卷或硬件在断电后都能恢复。
 - `Wal.FsyncIntervalMs`：WAL fsync 定时器周期，默认 `1000`；仅在定时刷盘模式生效，调度周期不是严格的数据丢失时间上限。设为 `0` 会停用定时刷盘，只在轮转（包括回收当前 WAL 的 checkpoint）及正常关闭时刷盘。

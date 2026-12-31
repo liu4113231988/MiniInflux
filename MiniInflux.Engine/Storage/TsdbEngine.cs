@@ -66,6 +66,7 @@ public class TsdbEngine : IDisposable
     // ponytail: global concurrency gate for slow read paths. Without it, N concurrent slow queries each
     // spawn up to 8 reader threads, exhausting the thread pool so *every* query times out together.
     private readonly SemaphoreSlim _queryGate;
+    private readonly int _readDecodeParallelism;
     private readonly SegmentPublicationGate _segmentPublication = new();
 
     /// <summary>Keep compaction inputs and metadata stable until the read is disposed.</summary>
@@ -143,8 +144,12 @@ public class TsdbEngine : IDisposable
         ILogger? logger = null,
         bool walSyncOnWrite = false,
         bool deferMaintenance = false,
-        int compactionBlockPoints = 8192)
+        int compactionBlockPoints = 8192,
+        int readDecodeParallelism = 1)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(readDecodeParallelism, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(readDecodeParallelism, 8);
+        _readDecodeParallelism = readDecodeParallelism;
         ArgumentOutOfRangeException.ThrowIfLessThan(compactionBlockPoints, 256);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(compactionBlockPoints, 8192);
         _root = rootPath; _threshold = flushThreshold; _maxSeriesPerDb = maxSeriesPerDb; _maxBufferPoints = maxBufferPoints; _maxBufferBytes = maxBufferBytes;
@@ -1601,7 +1606,8 @@ public class TsdbEngine : IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
                 IEnumerable<SegmentColumn> read = allowedTags is { Count: <= 32 } && decodedBytes <= budget
                     ? ReadSegmentColumns(db, rp, path, fields, measurement, min, max, allowedTags)
-                    : SegmentReader.EnumerateSegmentColumnsSequential(path, fields, measurement, min, max, allowedTags);
+                    : SegmentReader.EnumerateProjectedColumns(path, fields, measurement, min, max, allowedTags,
+                        ranges.Count >= 64 ? _readDecodeParallelism : 1, Math.Min(8L << 20, budget / 8), cancellationToken);
                 foreach (var column in read)
                 {
                     cancellationToken.ThrowIfCancellationRequested();

@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Numerics;
 using MiniInflux.Net10.Model;
@@ -142,6 +144,105 @@ public static class CompressionCodec
         };
     }
 
+    // V4 block headers already contain the exact point count. A numeric
+    // payload needs at most ten encoded bytes per sample plus its count and
+    // fixed initial bits. Decode Brotli straight into bounded pooled storage
+    // instead of growing a MemoryStream and copying it again.
+    private const int MaxPooledNumericPoints = 1_000_000;
+
+    internal static List<long> DecodeTimestamps(TimestampCodecKind codec, BlockCompressionKind compression,
+        byte[] payload, int expectedCount)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(expectedCount);
+        List<long> Decode(ReadOnlySpan<byte> data) => codec switch
+        {
+            TimestampCodecKind.DeltaOfDeltaVarint => DecodeTimestampsLegacy(data, expectedCount),
+            TimestampCodecKind.Gorilla => DecodeTimestampsGorilla(data, expectedCount),
+            _ => throw new InvalidDataException($"unsupported timestamp codec: {codec}")
+        };
+        if (compression == BlockCompressionKind.None) return Decode(payload);
+        if (compression != BlockCompressionKind.Brotli)
+            throw new InvalidDataException($"unsupported block compression: {compression}");
+        if (expectedCount > MaxPooledNumericPoints)
+            return Decode(DecompressBrotli(payload));
+        var buffer = ArrayPool<byte>.Shared.Rent(checked(expectedCount * 10 + 32));
+        try
+        {
+            var decoded = DecompressNumeric(payload, buffer.AsSpan(0, expectedCount * 10 + 32));
+            return Decode(buffer.AsSpan(0, decoded));
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
+    internal static List<FieldValue> DecodeValues(FieldKind kind, ValueCodecKind codec, BlockCompressionKind compression,
+        byte[] payload, int expectedCount)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(expectedCount);
+        // Dictionary-encoded strings are not bounded by point count.
+        if (kind == FieldKind.String)
+        {
+            var result = DecodeValues(kind, codec, compression, payload);
+            if (result.Count != expectedCount) throw new InvalidDataException("value block point count mismatch");
+            return result;
+        }
+        List<FieldValue> Decode(ReadOnlySpan<byte> data) => (kind, codec) switch
+        {
+            (FieldKind.Float, ValueCodecKind.Legacy) => DecodeFloatValuesLegacy(data, expectedCount),
+            (FieldKind.Float, ValueCodecKind.Gorilla) => DecodeFloatValuesGorilla(data, expectedCount),
+            (FieldKind.Integer, ValueCodecKind.Legacy) => DecodeIntValuesLegacy(data, expectedCount),
+            (FieldKind.Boolean, ValueCodecKind.Legacy) => DecodeBoolValuesLegacy(data, expectedCount),
+            _ => throw new InvalidDataException($"unsupported field/codec: {kind}, {codec}")
+        };
+        if (compression == BlockCompressionKind.None) return Decode(payload);
+        if (compression != BlockCompressionKind.Brotli)
+            throw new InvalidDataException($"unsupported block compression: {compression}");
+        if (expectedCount > MaxPooledNumericPoints)
+            return Decode(DecompressBrotli(payload));
+        var buffer = ArrayPool<byte>.Shared.Rent(checked(expectedCount * 10 + 32));
+        try
+        {
+            var decoded = DecompressNumeric(payload, buffer.AsSpan(0, expectedCount * 10 + 32));
+            return Decode(buffer.AsSpan(0, decoded));
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
+    private static int DecompressNumeric(ReadOnlySpan<byte> payload, Span<byte> output)
+    {
+        using var decoder = new BrotliDecoder();
+        var status = decoder.Decompress(payload, output, out var consumed, out var written);
+        if (status != OperationStatus.Done || consumed != payload.Length)
+            throw new InvalidDataException("invalid or oversized Brotli numeric block");
+        return written;
+    }
+
+    // Span-based varint avoids a MemoryStream.ReadByte call for every byte.
+    // The tenth byte can carry only the highest bit of UInt64.
+    private static ulong ReadVarUInt64(ReadOnlySpan<byte> data, ref int offset)
+    {
+        if ((uint)offset >= (uint)data.Length) throw new EndOfStreamException();
+        var first = data[offset++];
+        if (first < 128) return first;
+        ulong value = (uint)(first & 127);
+        for (int shift = 7; shift <= 63; shift += 7)
+        {
+            if ((uint)offset >= (uint)data.Length) throw new EndOfStreamException();
+            var b = data[offset++];
+            if (shift == 63 && b > 1) throw new InvalidDataException("invalid UInt64 varint");
+            value |= (ulong)(b & 127) << shift;
+            if (b < 128) return value;
+        }
+        throw new InvalidDataException("invalid UInt64 varint");
+    }
+
+    private static int ReadCount(ReadOnlySpan<byte> data, ref int offset, int expectedCount)
+    {
+        var count = ReadVarUInt64(data, ref offset);
+        if (count > int.MaxValue || (expectedCount >= 0 && count != (ulong)expectedCount))
+            throw new InvalidDataException("invalid compressed block point count");
+        return (int)count;
+    }
+
     private static TimestampEncodedBlock ChooseBestTimestampBlock(params (TimestampCodecKind Codec, byte[] Payload)[] candidates)
     {
         if (candidates.Length == 0)
@@ -255,21 +356,22 @@ public static class CompressionCodec
         return ms.ToArray();
     }
 
-    private static List<long> DecodeTimestampsLegacy(byte[] data)
+    private static List<long> DecodeTimestampsLegacy(ReadOnlySpan<byte> data, int expectedCount = -1)
     {
-        using var ms = new MemoryStream(data);
-        var count = ReadCount(ms);
+        var offset = 0;
+        var count = ReadCount(data, ref offset, expectedCount);
+        if (count > data.Length - offset) throw new InvalidDataException("truncated varint block");
         var result = new List<long>(count);
         if (count == 0)
             return result;
 
-        var first = Varint.UnZigZag(Varint.ReadUInt64(ms));
+        var first = Varint.UnZigZag(ReadVarUInt64(data, ref offset));
         result.Add(first);
         long previous = first;
         long previousDelta = 0;
         for (int i = 1; i < count; i++)
         {
-            var deltaOfDelta = Varint.UnZigZag(Varint.ReadUInt64(ms));
+            var deltaOfDelta = Varint.UnZigZag(ReadVarUInt64(data, ref offset));
             var delta = previousDelta + deltaOfDelta;
             var timestamp = previous + delta;
             result.Add(timestamp);
@@ -310,15 +412,18 @@ public static class CompressionCodec
         return ms.ToArray();
     }
 
-    private static List<long> DecodeTimestampsGorilla(byte[] data)
+    private static List<long> DecodeTimestampsGorilla(ReadOnlySpan<byte> data, int expectedCount = -1)
     {
-        using var ms = new MemoryStream(data);
-        var count = ReadCount(ms);
+        var offset = 0;
+        var count = ReadCount(data, ref offset, expectedCount);
+        var requiredBits = count == 0 ? 0L : count == 1 ? 64L : 128L + count - 2;
+        if (requiredBits > (data.Length - offset) * 8L)
+            throw new InvalidDataException("truncated Gorilla block");
         var result = new List<long>(count);
         if (count == 0)
             return result;
 
-        using var reader = new BitReader(ms);
+        var reader = new BitReader(data[offset..]);
         var first = unchecked((long)reader.ReadBits(64));
         result.Add(first);
         if (count == 1)
@@ -332,7 +437,7 @@ public static class CompressionCodec
 
         for (int i = 2; i < count; i++)
         {
-            var deltaOfDelta = ReadTimestampDeltaOfDelta(reader);
+            var deltaOfDelta = ReadTimestampDeltaOfDelta(ref reader);
             var delta = previousDelta + deltaOfDelta;
             var timestamp = previous + delta;
             result.Add(timestamp);
@@ -376,7 +481,7 @@ public static class CompressionCodec
         writer.WriteBits(unchecked((ulong)deltaOfDelta), 64);
     }
 
-    private static long ReadTimestampDeltaOfDelta(BitReader reader)
+    private static long ReadTimestampDeltaOfDelta(ref BitReader reader)
     {
         if (!reader.ReadBit())
             return 0;
@@ -425,15 +530,16 @@ public static class CompressionCodec
         return ms.ToArray();
     }
 
-    private static List<FieldValue> DecodeFloatValuesLegacy(byte[] data)
+    private static List<FieldValue> DecodeFloatValuesLegacy(ReadOnlySpan<byte> data, int expectedCount = -1)
     {
-        using var ms = new MemoryStream(data);
-        var count = ReadCount(ms);
+        var offset = 0;
+        var count = ReadCount(data, ref offset, expectedCount);
+        if (count > data.Length - offset) throw new InvalidDataException("truncated varint block");
         var result = new List<FieldValue>(count);
         ulong previous = 0;
         for (int i = 0; i < count; i++)
         {
-            var bits = Varint.ReadUInt64(ms) ^ previous;
+            var bits = ReadVarUInt64(data, ref offset) ^ previous;
             result.Add(FieldValue.FromDouble(BitConverter.Int64BitsToDouble(unchecked((long)bits))));
             previous = bits;
         }
@@ -495,15 +601,18 @@ public static class CompressionCodec
         return ms.ToArray();
     }
 
-    private static List<FieldValue> DecodeFloatValuesGorilla(byte[] data)
+    private static List<FieldValue> DecodeFloatValuesGorilla(ReadOnlySpan<byte> data, int expectedCount = -1)
     {
-        using var ms = new MemoryStream(data);
-        var count = ReadCount(ms);
+        var offset = 0;
+        var count = ReadCount(data, ref offset, expectedCount);
+        var requiredBits = count == 0 ? 0L : 64L + count - 1;
+        if (requiredBits > (data.Length - offset) * 8L)
+            throw new InvalidDataException("truncated Gorilla block");
         var result = new List<FieldValue>(count);
         if (count == 0)
             return result;
 
-        using var reader = new BitReader(ms);
+        var reader = new BitReader(data[offset..]);
         var previousBits = reader.ReadBits(64);
         result.Add(FieldValue.FromDouble(BitConverter.Int64BitsToDouble(unchecked((long)previousBits))));
 
@@ -562,15 +671,16 @@ public static class CompressionCodec
         return ms.ToArray();
     }
 
-    private static List<FieldValue> DecodeIntValuesLegacy(byte[] data)
+    private static List<FieldValue> DecodeIntValuesLegacy(ReadOnlySpan<byte> data, int expectedCount = -1)
     {
-        using var ms = new MemoryStream(data);
-        var count = ReadCount(ms);
+        var offset = 0;
+        var count = ReadCount(data, ref offset, expectedCount);
+        if (count > data.Length - offset) throw new InvalidDataException("truncated varint block");
         var result = new List<FieldValue>(count);
         long previous = 0;
         for (int i = 0; i < count; i++)
         {
-            previous += Varint.UnZigZag(Varint.ReadUInt64(ms));
+            previous += Varint.UnZigZag(ReadVarUInt64(data, ref offset));
             result.Add(FieldValue.FromInteger(previous));
         }
         return result;
@@ -616,14 +726,13 @@ public static class CompressionCodec
         return (int)value;
     }
 
-    private static List<FieldValue> DecodeBoolValuesLegacy(byte[] data)
+    private static List<FieldValue> DecodeBoolValuesLegacy(ReadOnlySpan<byte> data, int expectedCount = -1)
     {
-        using var ms = new MemoryStream(data);
-        var count = ReadCount(ms);
-        var payload = new byte[ms.Length - ms.Position];
-        // ReadExactly: a short read means a truncated payload; zero-filling would silently
-        // produce wrong values instead of surfacing the corruption.
-        ms.ReadExactly(payload);
+        var offset = 0;
+        var count = ReadCount(data, ref offset, expectedCount);
+        var payload = data[offset..];
+        if ((count + 7L) / 8 > payload.Length)
+            throw new InvalidDataException("truncated boolean block");
         var result = new List<FieldValue>(count);
         for (int i = 0; i < count; i++)
             result.Add(FieldValue.FromBoolean(((payload[i / 8] >> (i % 8)) & 1) == 1));
@@ -738,43 +847,56 @@ public static class CompressionCodec
         public void Dispose() => Flush();
     }
 
-    private sealed class BitReader : IDisposable
+    private ref struct BitReader(ReadOnlySpan<byte> data)
     {
-        private readonly Stream _stream;
-        private int _currentByte = -1;
-        private int _bitIndex = 8;
-
-        public BitReader(Stream stream) => _stream = stream;
+        private readonly ReadOnlySpan<byte> _data = data;
+        private int _byteOffset;
+        private int _bitOffset;
 
         public bool ReadBit()
         {
-            if (_bitIndex == 8)
+            if ((uint)_byteOffset >= (uint)_data.Length)
+                throw new EndOfStreamException();
+            var value = (_data[_byteOffset] & (128 >> _bitOffset)) != 0;
+            if (++_bitOffset == 8)
             {
-                _currentByte = _stream.ReadByte();
-                if (_currentByte < 0)
-                    throw new EndOfStreamException();
-                _bitIndex = 0;
+                _byteOffset++;
+                _bitOffset = 0;
             }
-
-            var value = ((_currentByte >> (7 - _bitIndex)) & 1) == 1;
-            _bitIndex++;
             return value;
         }
 
         public ulong ReadBits(int bitCount)
         {
-            ulong value = 0;
-            for (int i = 0; i < bitCount; i++)
-            {
-                value <<= 1;
-                if (ReadBit())
-                    value |= 1;
-            }
-            return value;
-        }
+            if (bitCount == 0) return 0;
+            if (bitCount is < 0 or > 64) throw new InvalidDataException("invalid bit count");
+            var bytes = _data.Length - _byteOffset;
+            if (bytes * 8L - _bitOffset < bitCount) throw new EndOfStreamException();
 
-        public void Dispose()
-        {
+            // Most Gorilla windows fit in one unaligned 64-bit word. Read the
+            // entire window at once, without iterating through individual bits.
+            ulong value;
+            if (bytes >= 8)
+            {
+                var word = BinaryPrimitives.ReadUInt64BigEndian(_data[_byteOffset..]);
+                value = (word << _bitOffset) >> (64 - bitCount);
+                var extra = _bitOffset + bitCount - 64;
+                if (extra > 0)
+                    value |= (uint)(_data[_byteOffset + 8] >> (8 - extra));
+            }
+            else
+            {
+                // At the payload tail there may be fewer than eight bytes.
+                // Copy whole available bytes to the high end of the word.
+                ulong word = 0;
+                for (int i = 0; i < bytes; i++)
+                    word |= (ulong)_data[_byteOffset + i] << (56 - i * 8);
+                value = (word << _bitOffset) >> (64 - bitCount);
+            }
+            var advance = _bitOffset + bitCount;
+            _byteOffset += advance >> 3;
+            _bitOffset = advance & 7;
+            return value;
         }
     }
 
