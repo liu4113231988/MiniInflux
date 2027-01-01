@@ -117,6 +117,61 @@ public sealed class ProjectedColumnQueryTests : IDisposable
     }
 
     [Fact]
+    public async Task MetadataAggregate_MultipleSeriesOneFile_LateWritesAndDeletesRemainExact()
+    {
+        using var engine = Engine("metadata-multi-series");
+        await engine.WriteAsync("db", "autogen", [P("a", 1, 1), P("b", 2, 2), P("a", 3, 3), P("b", 4, 4)]);
+        engine.FlushAll();
+        const string sum = "SELECT sum(value),count(value) FROM cpu WHERE host =~ /^(a|b)$/";
+        var initial = Q(engine, sum);
+        Assert.True(initial.Report.UsedAggregatePushdown);
+        var row = Assert.Single(Assert.Single(initial.Response.Results[0].Series!).Values);
+        Assert.Equal(10d, row[1]);
+        Assert.Equal(4L, Convert.ToInt64(row[2]));
+        await engine.WriteAsync("db", "autogen", [P("a", 5, 5), P("b", 6, 6)]);
+        var disjoint = Q(engine, sum);
+        Assert.True(disjoint.Report.UsedAggregatePushdown);
+        row = Assert.Single(Assert.Single(disjoint.Response.Results[0].Series!).Values);
+        Assert.Equal(21d, row[1]);
+        Assert.Equal(6L, Convert.ToInt64(row[2]));
+        // A late replacement overlaps a block. Metadata cannot count or sum it twice.
+        await engine.WriteAsync("db", "autogen", [P("a", 3, 300)]);
+        var overlap = Q(engine, sum);
+        row = Assert.Single(Assert.Single(overlap.Response.Results[0].Series!).Values);
+        Assert.Equal(318d, row[1]);
+        Assert.Equal(6L, Convert.ToInt64(row[2]));
+        engine.DeleteFromMeasurement("db", "autogen", "cpu", 3, 3);
+        var deleted = Q(engine, sum);
+        row = Assert.Single(Assert.Single(deleted.Response.Results[0].Series!).Values);
+        Assert.Equal(18d, row[1]);
+        Assert.Equal(5L, Convert.ToInt64(row[2]));
+        var countOnly = Q(engine, "SELECT count(value) FROM cpu WHERE host =~ /^(a|b)$/");
+        Assert.Equal(5L, Convert.ToInt64(Assert.Single(Assert.Single(countOnly.Response.Results[0].Series!).Values)[1]));
+    }
+
+    [Fact]
+    public async Task StreamingAggregates_ShareOnlyIdenticalFieldStateAndPreserveAliases()
+    {
+        using var engine = Engine("shared-aggregate");
+        var points = new List<Point>
+        {
+            P("a", 1, 1), P("b", 2, 2), P("a", 3, 3), P("b", 4, 4)
+        };
+        points[0].Fields["other"] = FieldValue.FromDouble(10);
+        points[2].Fields["other"] = FieldValue.FromDouble(30);
+        await engine.WriteAsync("db", "autogen", points);
+        const string sql = "SELECT sum(value) AS s,mean(value) AS a,count(other) AS oc,max(value) AS mx,"
+            + "min(other) AS omin,sum(other) AS os,count(value) AS c,sum(value) AS again FROM cpu GROUP BY time(10ns)";
+        var before = Q(engine, sql);
+        Assert.True(before.Report.UsedStreamingAggregate);
+        Assert.False(before.Report.UsedProjectedColumnScan);
+        var row = Assert.Single(Assert.Single(before.Response.Results[0].Series!).Values);
+        Assert.Equal(new object?[] { 10d, 2.5d, 2L, 4d, 10d, 40d, 4L, 10d }, row.Skip(1).ToArray());
+        engine.FlushAll();
+        Same(before, Q(engine, sql));
+    }
+
+    [Fact]
     public async Task HistoricalWindowSkipsOnlyDisjointBufferGenerations()
     {
         using var disk = Engine("buffer-range");

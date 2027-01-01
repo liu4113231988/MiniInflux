@@ -133,7 +133,8 @@ var engine = new TsdbEngine(
     walSyncOnWrite: options.Wal.SyncOnWrite,
     deferMaintenance: true,
     compactionBlockPoints: options.Storage.CompactionBlockPoints,
-    readDecodeParallelism: options.Storage.ReadDecodeParallelism);
+    readDecodeParallelism: options.Storage.ReadDecodeParallelism,
+    maxSegmentMetadataCacheBytes: options.Storage.MaxSegmentMetadataCacheBytes);
 
 builder.Services.AddSingleton(engine);
 var writeQueue = new WriteQueue(engine, options.Write.QueueCapacity, options.Write.BatchSize,
@@ -144,7 +145,8 @@ builder.Services.AddSingleton(new QueryExecutor(
     options.Storage.MaxQueryPoints,
     options.Storage.MaxQueryDurationMs,
     options.Storage.MaxQueryMemoryBytes,
-    fairSegmentAdmission: true));
+    fairSegmentAdmission: true,
+    maxConcurrentQueries: options.Storage.MaxConcurrentQueries));
 builder.Services.AddSingleton(options);
 builder.Services.AddSingleton(tokenStore);
 builder.Services.AddSingleton(authenticationGuard);

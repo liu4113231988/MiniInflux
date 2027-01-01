@@ -130,6 +130,9 @@ public sealed class MetricsCollector
             ["continuous_query_recompute_buckets_total"] = stats.ContinuousQueryRecomputeBucketsTotal,
             ["last_continuous_query_duration_ms"] = stats.LastContinuousQueryDurationMs,
             ["segment_files"] = stats.SegmentCount,
+            ["segment_metadata_cache_estimated_bytes"] = stats.SegmentMetadataCacheEstimatedBytes,
+            ["segment_metadata_cache_limit_bytes"] = stats.SegmentMetadataCacheLimitBytes,
+            ["segment_metadata_incomplete_rps"] = stats.SegmentMetadataIncompleteRps,
             ["compaction_running"] = stats.CompactionRunning ? 1 : 0,
             ["compaction_total"] = stats.CompactionCount,
             ["compaction_tasks_total"] = stats.CompactionTasksTotal,
@@ -167,6 +170,7 @@ public sealed class MetricsCollector
         foreach (var db in _engine.ListDatabases())
             cardinality[db] = _engine.GetSeriesCardinality(db);
         var compaction = _engine.GetCompactionStats();
+        var metadataBudget = _engine.GetMetadataCacheBudgetStats();
         var durationBuckets = new Dictionary<string, long>(StringComparer.Ordinal);
         for (int i = 0; i < QueryDurationBoundsMs.Length; i++)
             durationBuckets[$"le_{QueryDurationBoundsMs[i]}"] = Interlocked.Read(ref _queryDurationBuckets[i]);
@@ -191,6 +195,9 @@ public sealed class MetricsCollector
             ContinuousQueryRecomputeBucketsTotal = ContinuousQueryRecomputeBucketsTotal,
             LastContinuousQueryDurationMs = LastContinuousQueryDurationMs,
             SegmentCount = CountSegmentFiles(),
+            SegmentMetadataCacheEstimatedBytes = metadataBudget.EstimatedBytes,
+            SegmentMetadataCacheLimitBytes = metadataBudget.LimitBytes,
+            SegmentMetadataIncompleteRps = metadataBudget.IncompleteRetentionPolicies,
             QuarantinedSegments = _engine.QuarantinedSegments.Count,
             CompactionRunning = compaction.Running || CompactionRunning,
             CompactionCount = compaction.TotalRuns > 0 ? compaction.TotalRuns : CompactionCount,
@@ -364,6 +371,12 @@ public sealed class MetricsCollector
         sb.AppendLine("# HELP mini_influx_segment_files Total number of segment files.");
         sb.AppendLine("# TYPE mini_influx_segment_files gauge");
         sb.AppendLine($"mini_influx_segment_files {stats.SegmentCount}");
+        sb.AppendLine("# TYPE mini_influx_segment_metadata_cache_estimated_bytes gauge");
+        sb.AppendLine($"mini_influx_segment_metadata_cache_estimated_bytes {stats.SegmentMetadataCacheEstimatedBytes}");
+        sb.AppendLine("# TYPE mini_influx_segment_metadata_cache_limit_bytes gauge");
+        sb.AppendLine($"mini_influx_segment_metadata_cache_limit_bytes {stats.SegmentMetadataCacheLimitBytes}");
+        sb.AppendLine("# TYPE mini_influx_segment_metadata_incomplete_rps gauge");
+        sb.AppendLine($"mini_influx_segment_metadata_incomplete_rps {stats.SegmentMetadataIncompleteRps}");
 
         sb.AppendLine("# HELP mini_influx_compaction_running Whether compaction is currently running.");
         sb.AppendLine("# TYPE mini_influx_compaction_running gauge");
@@ -514,6 +527,9 @@ public sealed class DebugStats
     public long ContinuousQueryRecomputeBucketsTotal { get; set; }
     public long LastContinuousQueryDurationMs { get; set; }
     public int SegmentCount { get; set; }
+    public long SegmentMetadataCacheEstimatedBytes { get; set; }
+    public long SegmentMetadataCacheLimitBytes { get; set; }
+    public int SegmentMetadataIncompleteRps { get; set; }
     public bool CompactionRunning { get; set; }
     public long CompactionCount { get; set; }
     public long CompactionTasksTotal { get; set; }

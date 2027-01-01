@@ -64,9 +64,9 @@ def historical_cases(samples):
         start = b.ORIGIN + (mid-10)*b.INTERVAL
         stop = start + 20*b.INTERVAL
         cases["historical_broad"].append(aggregate_case(start, stop, range(b.SERIES), ""))
-        station = index*2
+        station = index*2 if b.SERIES == 2000 else index * (b.SERIES//100-1)//7
         cases["historical_station"].append(aggregate_case(start,stop,range(station*100,(station+1)*100),f" AND station='u{station:02d}'"))
-        sid = index*200
+        sid = index*200 if b.SERIES == 2000 else index*(b.SERIES-1)//7
         expected = [(ts,v) for ts,v in b.expected_series(sid, samples, max(0,mid-11),mid+11) if start <= ts < stop]
         sql = f"SELECT value FROM telemetry WHERE sensor='s{sid:04d}' AND time >= {start} AND time < {stop} ORDER BY time ASC"
         def check(series, expected=expected):
@@ -113,6 +113,7 @@ def run(args, label, binary, engine, fixture, cases, readers, seconds):
         preload_points = 0
         samples = []
         errors = []
+        stopped_early = None
         started = None
         def client():
             c = b.Server(server.args,root)
@@ -211,6 +212,9 @@ def run(args, label, binary, engine, fixture, cases, readers, seconds):
                             else:
                                 raise RuntimeError(f"debug/stats HTTP {status}")
                         samples.append(sample)
+                        if args.rss_soft_limit_mib and sample["rss_bytes"] >= args.rss_soft_limit_mib * (1 << 20):
+                            stopped_early = f"RSS soft limit {args.rss_soft_limit_mib} MiB"
+                            break
                         stop.wait(min(2,max(0,seconds-(time.monotonic()-started))))
                 finally: stop.set()
                 writer_future.result()
@@ -225,15 +229,16 @@ def run(args, label, binary, engine, fixture, cases, readers, seconds):
             expected_count=args.samples*b.SERIES-sum((args.samples+36-((-s)%37))//37 for s in jitter)+preload_points+write_points
             count_sql="SELECT count(value) AS c FROM telemetry"
             def verify_count():
-                data,_=server.query(count_sql)
+                data,ms=server.query(count_sql)
                 if b.rows(data)[0]["c"]!=expected_count:
                     raise RuntimeError(f"final count mismatch: {data} expected {expected_count}")
+                return ms
             if args.flush_before_final_check and engine == "mini":
                 # Outside the timed mixed workload; recent queries already checked
                 # acknowledged values in the live buffer. Avoid a huge unflushed
                 # full-series count dominating the verification wall time.
                 server.admin("flush")
-            verify_count()
+            final_count_ms = verify_count()
             if engine == "mini":
                 status, body, _, _ = server.request("GET","/health",timeout=10)
                 if status != 200:
@@ -243,7 +248,7 @@ def run(args, label, binary, engine, fixture, cases, readers, seconds):
                 final_health = None
             server.stop()
             restart=server.start()
-            verify_count()
+            restarted_count_ms = verify_count()
             # Verify oldest/history and latest written raw series after clean restart.
             for sql,check in [cases["historical_raw"][0],cases["historical_broad"][0]]:
                 data,_=server.query(sql);check(data)
@@ -256,14 +261,16 @@ def run(args, label, binary, engine, fixture, cases, readers, seconds):
             server.stop()
             if cold.hashes(fixture/"data")!=before:
                 raise RuntimeError("source fixture segments changed")
-        result={"engine":engine,"label":label,"readers":readers,"target_seconds":seconds,"elapsed_s":elapsed,
+        result={"engine":engine,"label":label,"readers":readers,"series":b.SERIES,"nominal_samples":args.samples,"target_seconds":seconds,"elapsed_s":elapsed,"stopped_early":stopped_early,
                 "startup_ms":startup,"restart_ms":restart,"preload_points":preload_points,"write_points":write_points,
                 "write_points_per_s":write_points/elapsed,"write_ms":summarize(writes),
                 "read_qps":sum(map(len,timings.values()))/elapsed,
                 "query_ms":{k:summarize(v) for k,v in timings.items()},
                 "peak_rss_bytes":max(s["rss_bytes"] for s in samples),"peak_wal_bytes":max((s["wal_bytes"] for s in samples if s["wal_bytes"] is not None), default=None),
                 "peak_segments":max((s["segments"] for s in samples if s["segments"] is not None), default=None),
-                "storage_failures": max((next((v for k,v in s.get("health",{}).items() if k.lower()=="storagefailures"),0) for s in samples),default=0),
+                "storage_failures": max([next((v for k,v in s.get("health",{}).items() if k.lower()=="storagefailures"),0) for s in samples] +
+                                        [next((v for k,v in (final_health or {}).items() if k.lower()=="storagefailures"),0)]),
+                "final_count_ms":final_count_ms,"restarted_count_ms":restarted_count_ms,
                 "samples":samples,"final_health":final_health,
                 "final_verified_points":expected_count,"stopped_footprint":b.footprint(root/"data")}
         print(json.dumps({k:v for k,v in result.items() if k!="samples"}),flush=True)
@@ -275,14 +282,16 @@ def main():
     for name in ("baseline","candidate","influx","mini-fixture","influx-fixture","work-root","output","dotnet"):
         p.add_argument("--"+name,type=pathlib.Path,required=name in ("baseline","mini-fixture","work-root","output"))
     p.add_argument("--samples",type=int,default=6500)
+    p.add_argument("--series",type=int,default=2000)
     p.add_argument("--readers",type=int,nargs="+",default=[4,8,16])
     p.add_argument("--seconds",type=int,default=120)
     p.add_argument("--rounds",type=int,default=1)
     p.add_argument("--write-interval",type=float,default=.2)
     p.add_argument("--preload-sweeps", type=int, default=0, help="optional unmeasured writes before mixed load; use with a larger test-only flush threshold")
     p.add_argument("--flush-before-final-check",action="store_true",help="flush Mini after timed workload but before the full count verification (recent queries still check live data)")
+    p.add_argument("--rss-soft-limit-mib",type=int,default=0,help="stop issuing load after sampled RSS exceeds this limit; report early termination (not a hard OOM guard)")
     a=p.parse_args()
-    if not 100<=a.samples<=10000 or not 10<=a.seconds<=3600 or not 1<=a.rounds<=10 or not all(1<=r<=32 for r in a.readers) or not .05<=a.write_interval<=5 or not 0<=a.preload_sweeps<=400:
+    if not 100<=a.samples<=20000 or not 2000<=a.series<=10000 or a.samples*a.series>60_000_000 or not 10<=a.seconds<=3600 or not 1<=a.rounds<=10 or not all(1<=r<=32 for r in a.readers) or not .05<=a.write_interval<=5 or not 0<=a.preload_sweeps<=400 or a.rss_soft_limit_mib < 0:
         p.error("invalid workload bounds")
     if bool(a.influx)!=bool(a.influx_fixture): p.error("provide both influx binary and fixture")
     for field in ("baseline","candidate","influx","mini_fixture","influx_fixture","work_root","dotnet"):
@@ -297,6 +306,7 @@ def main():
     configs=[("baseline",a.baseline,"mini",a.mini_fixture)]
     if a.candidate: configs.append(("candidate",a.candidate,"mini",a.mini_fixture))
     if a.influx: configs.append(("influx",a.influx,"influx",a.influx_fixture))
+    b.configure_series(a.series)
     cases=historical_cases(a.samples)
     results=[]
     for readers in a.readers:

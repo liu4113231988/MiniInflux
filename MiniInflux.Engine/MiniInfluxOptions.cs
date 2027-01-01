@@ -99,6 +99,7 @@ public sealed class MiniInfluxOptions
                 MaxConcurrentQueries = ReadInt(config, 0, "Storage:MaxConcurrentQueries"),
                 MaxBufferBytes = ReadLong(config, 0, "Storage:MaxBufferBytes"),
                 MaxQueryMemoryBytes = ReadLong(config, 512L * 1024 * 1024, "Storage:MaxQueryMemoryBytes"),
+                MaxSegmentMetadataCacheBytes = Math.Max(0, ReadLong(config, 256L << 20, "Storage:MaxSegmentMetadataCacheBytes")),
                 MinFreeDiskBytes = Math.Max(0, ReadLong(config, 1L * 1024 * 1024 * 1024, "Storage:MinFreeDiskBytes")),
                 FlushColdDurationMs = ReadInt(config, 600_000, "Storage:FlushColdDurationMs"),
                 CompactionBlockPoints = ReadInt(config, 8192, "Storage:CompactionBlockPoints"),
@@ -303,6 +304,8 @@ public sealed class StorageOptions
     public int MaxConcurrentQueries { get; init; } = 0;
     public long MaxBufferBytes { get; init; }
     public long MaxQueryMemoryBytes { get; init; } = 512L * 1024 * 1024;
+    /// <summary>Estimated retained footer/series index byte budget; 0 disables admission.</summary>
+    public long MaxSegmentMetadataCacheBytes { get; init; } = 256L << 20;
     public long MinFreeDiskBytes { get; init; } = 1L * 1024 * 1024 * 1024;
     public int FlushColdDurationMs { get; init; } = 600_000;
     public long CompactionTargetBytes { get; init; } = 512L * 1024 * 1024;

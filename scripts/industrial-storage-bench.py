@@ -10,7 +10,7 @@ includes actual uncompressed line-protocol bytes, not an asserted 1 GiB on disk.
 Use --work-root on a real data volume to avoid accidentally benchmarking tmpfs.
 No production services/paths are accepted: this script starts its own server and
 creates a new data directory. Each run deletes only that directory unless --keep.
-One Measurement (telemetry) with exactly 2,000 distinct sensor-tag series, each
+One Measurement (telemetry) with --series distinct sensor-tag series (default 2,000), each
 with a single float field. Six deterministic patterns and minute timestamps;
 jitter signals include sparse missing samples. Default 6,500 sweeps produce
 about 1 GiB logical LP. A duplicate first sweep warms both write paths before
@@ -41,10 +41,20 @@ ORIGIN = 1764547200000000000
 INTERVAL = 60_000_000_000
 KINDS = ["constant", "quantized", "smooth", "step", "noise", "jitter"]
 DB = "industrial"
-PREFIXES = [
-    f"telemetry,sensor=s{s:04d},station=u{s // 100:02d},kind={KINDS[s % 6]} value=".encode()
-    for s in range(SERIES)
-]
+PREFIXES = []
+
+def configure_series(series):
+    """Use independent deterministic sensors while preserving the original fixture at 2000."""
+    global SERIES, PREFIXES
+    if not 2000 <= series <= 10000:
+        raise ValueError("series must be 2000..10000")
+    SERIES = series
+    PREFIXES = [
+        f"telemetry,sensor=s{s:04d},station=u{s // 100:02d},kind={KINDS[s % 6]} value=".encode()
+        for s in range(SERIES)
+    ]
+
+configure_series(SERIES)
 
 
 def sample(s, tick):
@@ -130,7 +140,7 @@ class Server:
                         "Http__AuthEnabled": "false", "Auth__Enabled": "false",
                         "Http__LogEnabled": "false", "Logging__Level": "Warning",
                         "Wal__SyncOnWrite": str(args.durability == "sync").lower(),
-                        "Wal__Fsync": "true", "Storage__MaxQueryPoints": "50000000",
+                        "Wal__Fsync": "true", "Storage__MaxQueryPoints": "100000000" if SERIES > 2000 else "50000000",
                         "Storage__MaxQueryDurationMs": "120000"})
             command = [str(args.binary)]
             if args.binary.suffix == ".dll":
@@ -425,6 +435,7 @@ def main():
     ap.add_argument("--dotnet", type=pathlib.Path, default=pathlib.Path("dotnet"))
     ap.add_argument("--output", type=pathlib.Path, required=True)
     ap.add_argument("--samples", type=int, default=6500)
+    ap.add_argument("--series", type=int, default=2000)
     ap.add_argument("--batch-samples", type=int, default=5)
     ap.add_argument("--iterations", type=int, default=9)
     ap.add_argument("--durability", choices=("sync", "periodic"), default="sync")
@@ -435,8 +446,9 @@ def main():
         ap.error("POSIX process shutdown required; use the existing PowerShell comparison on Windows")
     if args.samples < 50 or args.batch_samples < 1 or args.iterations < 1:
         ap.error("samples >=50, batch-samples >=1 and iterations >=1 required")
-    if args.samples > 10000 or args.batch_samples > 20:
-        ap.error("samples <=10000 and batch-samples <=20 for safety")
+    if not 2000 <= args.series <= 10000 or args.samples > 20000 or args.samples * args.series > 60_000_000 or args.batch_samples > 20:
+        ap.error("series 2000..10000, samples <=20000, nominal points <=60M, batch-samples <=20 for safety")
+    configure_series(args.series)
     args.binary = args.binary.resolve(strict=True)
     if args.dotnet.parent != pathlib.Path(".") or args.dotnet.exists():
         args.dotnet = args.dotnet.resolve(strict=True)

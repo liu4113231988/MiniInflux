@@ -7,7 +7,7 @@ namespace MiniInflux.Net10.Storage;
 /// </summary>
 internal sealed class ReadPhaseProfile : IDisposable
 {
-    internal enum Phase { Projection, Planning, OpenSegment, VerifyCrc, Payload, Decode, Aggregate, TimestampMemoHit, ValueMemoHit, Count }
+    internal enum Phase { Projection, Planning, OpenSegment, VerifyCrc, Payload, Decode, Aggregate, TimestampMemoHit, ValueMemoHit, OffsetIndexBuild, OffsetIndexBlock, Count }
 
     private static readonly AsyncLocal<ReadPhaseProfile?> Current = new();
     private readonly ReadPhaseProfile? _previous = Current.Value;

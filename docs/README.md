@@ -298,6 +298,7 @@ miniinfluxctl import influxdb-portable --path /backups/plant \
     "MaxConcurrentQueries": 0,
     "MaxBufferBytes": 0,
     "MaxQueryMemoryBytes": 536870912,
+    "MaxSegmentMetadataCacheBytes": 268435456,
     "MinFreeDiskBytes": 1073741824,
     "LastValueCacheMaxEntries": 1000000,
     "FlushColdDurationMs": 600000,
@@ -360,7 +361,8 @@ miniinfluxctl import influxdb-portable --path /backups/plant \
 - `ContinuousQuery.InitialBackfillDuration`：当 CQ 未显式声明 `RESAMPLE FOR` 时，首次创建或长时间停机恢复后默认允许补跑的窗口
 - `Storage.MinFreeDiskBytes`：健康检查要求的数据卷最小剩余空间；Production 必须设置为非零值
 - `Storage.MaxQueryDurationMs`：单次查询的时间上限（毫秒）；`0` 表示不限制。仓库默认配置为 `30000`，未配置时的代码默认值为 `10000`
-- `Storage.MaxConcurrentQueries`：同时执行的查询数量上限；`0` 表示不限制
+- `Storage.MaxConcurrentQueries`：独立服务端 SELECT 请求并发上限（普通、分块和快速查询均适用）；`0` 表示不限制入口请求，慢路径仍有内部并发保护。排队计入查询超时，取消会释放名额。
+- `Storage.MaxSegmentMetadataCacheBytes`：段 footer 元数据及 Series 索引的估算保留预算，默认 256 MiB，`0` 禁用保留。超预算时继续恢复完整 Series/Schema，并对不完整 RP 回退到按文件读取 footer，不能把部分索引当作完整索引；不会无限保留新历史块元数据。正常 compaction 回收已替换段的缓存。该值是保守估算预算，不是进程 RSS 硬上限。可通过 `/debug/stats`、`/debug/vars`、`/metrics` 观察预算、估算使用量和不完整 RP 数量。
 - `Storage.MaxSegmentFileBytes`：单个 segment 文件的目标大小上限，默认 512 MiB
 - `Storage.MinSegmentFileBytes`：flush 门控——估算字节低于该值的缓冲数据暂不生成 segment（避免小文件散射），累积到更大体积或冷数据超时后再落盘；`0` 表示不限制。WAL 已持久化这些点，延迟只推迟 WAL 截断，不丢数据
 - `Storage.MinSegmentFillRatio`：普通 flush 和旧版物化归并的尾合并填充率下限，不用于过滤输入 segment。现代在线/离线归并以实际编码字节及索引大小切分输出，最后一个文件允许小于目标；单个无法拆分的块可能超出目标。

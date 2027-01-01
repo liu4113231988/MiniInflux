@@ -659,3 +659,141 @@ Storage__CompactionBlockPoints=1024 python scripts/industrial-mixed-bench.py \
 ```
 
 本阶段 683 项 xUnit 全通过；包含迟到覆盖、WAL 回放/flush、独立读 admission 与嵌套读、取消/超时释放、分块/普通查询及发布失败保留输入和清理输出。未使用实际 21.2GB 或百 GB 现场数据，也未测试多小时/日的连续运行；下一阶段优先用实站备份或更大合成历史、不同字段类型和长时间并发复测缓存淘汰、查询内存与 compaction/WAL backlog，不再以压缩率作为优化目标。
+
+### 4 GiB 逻辑数据 / 5,000 测点扩容验收（2027-01-01）
+
+本轮把上一轮 2,000 Series/约 1 GiB 的工业数据规模扩大到 5,000 Series/10,400 个 nominal sweep，共 51,765,860 个实际采样点（包含不规则时刻及稀疏缺点），两端重新从同一确定性生成器写入。原始 Line Protocol 流 **4,295,688,449 字节（4.0007 GiB）**，SHA256 均为 `ee2fdfd340bd18e1dc3f055bcdf9e41279d3b36074a39b7ed7b87970b5c9f0ac`。不落盘原始 4 GiB 文本文件，只流式写入隔离实例；合成数据物理占用远小于用户真实 21.2GB 数据目录，不能等同于 4 GiB 物理数据库或推断现场压缩率。Linux x64 Native AOT，官方 InfluxDB 1.12.4、同步 WAL、Mini 已有 1024 点/块历史布局，均独立写入并排空，完整核对 Series/点数/原始值/聚合。
+
+| 初始 fixture | MiniInflux 8a30ce6 | InfluxDB 1.12.4 |
+|---|---:|---:|
+| ACK 点/秒（不含客户端生成） | 176,482 | 366,360 |
+| 生成和写入点/秒 | 140,898 | 251,106 |
+| 写后排空 (s) | 4.27 | 15.07 |
+| 停止后磁盘实际分配 MiB | 175.29 | 246.84 |
+| 段 / TSM 文件 | 13 | 3 |
+| 首次重启 /ping (ms) | 260.5 | 257.7 |
+
+写入为单次独立 fixture 生成结果，Mini 单客户端批量 ACK 仍落后于 InfluxDB，不能宣称读取优化同时消除了写入差距。压缩、编码输出、WAL、默认读解码并行度未修改。
+
+#### 实际暴露的读瓶颈与修复
+
+- 70,118 个历史列块分布于 13 个段；按旧 offset cache 估算需 32.41 MiB，略超固定全局 32 MiB，热单 Series 全历史查询跨段时反复淘汰。同样的磁盘布局，紧凑 offset 结构每块只保留查询需要的字段引用、时间边界、点数、ordinal、payload offset；每段内部名称去重，一个 Series 的连续物理段使用起点/长度、只有不连续部分才存额外 ordinal。保守估算 25.13 MiB，可在既有 32 MiB 全局、12 MiB 单文件上限内保留；不增加全局预算。冷构建直接解析经过 CRC 验证的 v4 headers，常见短名称使用栈缓冲和 span lookup，避免每块生成离线 repack 对象。独立同段冷请求以有界 striped single-flight 协调。已经存在 offset index 且选择稀疏时顺序 seek 读取目标列；密集扫描和旧格式保留原有顺序读。EXPLAIN ANALYZE 增加 offset_index_build_ms/calls 与 offset_index_block_reads。
+- 同一字段的多个简单流式聚合（count/sum/mean/min/max）共用同一个累加器，保留原有时间顺序及浮点精度，异字段各自状态。
+- 大库写入中的全历史 COUNT 出现秒级乃至合并发布超时。原聚合重复判断每个缓冲点线性扫描全部历史元数据（O(buffer × blocks)）。现在按 measurement/series/field 建排序区间，以二分证明是否可能重叠；重叠仍使用现有 LWW 准确路径。按 Series 筛选的 metadata pushdown 不再以文件路径覆盖同文件其他 Series；存在删除标记不得误用未过滤的 footer 汇总；COUNT fallback 先捕获缓冲再列举段，避免 flush 代际切换漏读，过滤删除并检查取消。
+- 686 项 xUnit 全通过，新回归含超过旧索引容量的 28,000 blocks、不连续物理顺序、宽窄投影一致、dense fallback、CRC 身份变化、同字段别名/异字段、同文件多测点、迟到覆盖/删除。无格式、压缩或默认缓存容量变更。
+
+#### 全历史 COUNT 与实时缓冲的专项复现
+
+在同样停止态 fixture 的独立复制库中，写入 3 个额外 sweep 共 14,932 点（Mini 默认 50,000 点 flush 阈值以下），执行完整 `SELECT count(value) AS c FROM telemetry` 两次，并停止、重启再次验证，所有版本返回 **51,780,792**。以下普通查询为实测 HTTP 耗时，不含客户端生成、数据校验与进程启动：
+
+| 版本 | 实时缓冲 COUNT P50 / P95 (ms) | 重启后 COUNT (ms) |
+|---|---:|---:|
+| 旧 Mini 8a30ce6 | 11,527.4 / 11,554.5 | 35.5 |
+| 最终 Mini | 116.3 / 132.9 | 61.9 |
+| InfluxDB 1.12.4 | 825.2 / 875.4 | 776.8 |
+
+旧 Mini 和最终 Mini 的健康状态均为 ready/0 失败；实时缓冲 COUNT P50 降约 99%，重启后的纯历史 COUNT 本次则由 35.5→61.9ms，属于独立两次低样本测量。该结果不代表任意高重叠/删除/部分覆盖 COUNT 都能走元数据快路径。
+
+#### 4 路持续混合读写（每个实例 90 秒）
+
+写入一个 5,000 测点 sweep/200ms（理论约 24,888 点/秒），同时运行历史宽/站点/原始/最近已 ACK 窗口的闭环查询，历史窗口在 8 个时间段轮转。真实 ACK 速率随压力变化。下表旧版与中间 offset-only 版先后运行，最终版在补齐冷索引、共享累加及 COUNT 范围判断后单独复测；同一 fixture 但非严格同时测量。所有结果核对与重启总点数通过；维护失败统计包含结束后全历史 COUNT 验证（旧版脚本仅在最终 health 中记录到该错误）。
+
+| 指标 | 旧 Mini | 中间 offset-only | 最终 Mini | InfluxDB 1.12.4 |
+|---|---:|---:|---:|---:|
+| 查询 QPS | 10.46 | 14.54 | 17.03 | 7.50 |
+| 写入 ACK 点/秒 | 21,751 | 23,531 | 24,111 | 22,588 |
+| 历史宽 P95/P99 (ms) | 1370.1/1665.8 | 974.8/1424.8 | 698.6/796.4 | 1427.2/2944.1 |
+| 实时宽 P95/P99 (ms) | 499.0/782.0 | 348.8/581.6 | 285.3/358.1 | 613.8/701.0 |
+| 写入 P95/P99 (ms) | 332.9/502.8 | 258.3/394.5 | 231.7/343.3 | 273.3/533.6 |
+| 峰值 RSS MiB | 1345 | 982 | 1074 | 4316 |
+| 运行中完成 compaction | 3 | 3 | 3 | — |
+| 结束健康失败计数 | 1 | 2 | 0 | — |
+
+最终版实际新写入 2,175,162 个点、重启精确核对 53,941,022 点，结束后的实时缓冲全库 COUNT 215.7ms、重启后 COUNT 89.8ms。旧版和中间版结束后的 health 记录 `compaction_publish`，最终版为 0。本轮最终版 4 路读吞吐较旧版增约 62.7%，历史宽 P99 降 52.2%；不外推为所有查询倍数提升。
+
+#### 8/16 路与内存容量边界
+
+同一 4 GiB 逻辑 fixture、同步 WAL、约 24,888 点/秒目标写入。8 路旧版/第一次和反向复测候选均为 90 秒；候选 16 路 120 秒。这里的候选为紧凑索引+共享聚合+索引化重叠判断版本；下一节进一步对更大数据规模的内存防护进行验证。
+
+| 版本/并发 | 查询 QPS | ACK 点/秒 | 历史宽 P95/P99 (ms) | 峰值 RSS MiB | 结束 COUNT (ms) | 存储失败 |
+|---|---:|---:|---:|---:|---:|---:|
+| 旧 Mini / 8 | 20.91 | 23,099 | 1050/1400 | 982 | 27,378 | 0 |
+| 候选 / 8 | 20.07 | 23,062 | 1117/1222 | 1010 | 173.3 | 0 |
+| 候选 / 8 复测 | 21.68 | 23,450 | 1015/1133 | 1006 | 227.3 | 0 |
+| 候选 / 16 | 22.61 | 18,443 | 1915/2113 | 1166 | 211.7 | 0 |
+
+8 路 InfluxDB 对照在采样 RSS 达 6,632 MiB 时触发预设 5,500 MiB 软停止阈值，实测只持续 4.86 秒，不将短时 QPS/P99 当作同等 90 秒比较。已确认该次写入及重启后的点数正确。上述机器可见内存约 9.7 GiB，未设置 InfluxDB 独立硬限制，软阈值仅用于停止继续发请求。16 路 Mini 下写入速率从 8 路约 23k 下降至 18.4k 点/秒、历史宽 P95 接近 2 秒，表明并发饱和之后应限制同时执行的大查询并观察写入延迟，不应仅追求更多查询并发。
+
+#### 读范围与冷/热偏移索引
+
+同一 5000 Series 的轮转历史窗、原始查询、单站及全 Series 查询，使用相同停止态文件，fresh process 首次查询并非 OS 冷盘。最终冷索引处理与聚合状态共享后，正向及反向各一轮（5/8 次热样本）；以下为各轮 P50，不以两轮小样本推断生产 P99：
+
+| 场景 | 旧 Mini 正向 / 反向 ms | 候选正向 / 反向 ms | InfluxDB 正向 ms |
+|---|---:|---:|---:|
+| 冷首宽聚合 | 461.7 / 279.5 | 403.2 / 331.4 | 529.6 |
+| 全单 Series 首次 | 77.8 / 50.3 | 102.8 / 64.7 | 15.8 |
+| 全单 Series 热 | 27.9 / 25.3 | 8.4 / 7.6 | 15.5 |
+| 轮转宽聚合热 | 215.7 / 234.9 | 209.2 / 221.8 | 420.4 |
+| 轮转站点热 | 10.0 / 12.6 | 7.0 / 7.6 | 5.8 |
+| 窄原始热 | 0.75 / 0.78 | 0.84 / 0.75 | 0.64 |
+
+全单 Series 热读持续提升，但首次建索引的查询仍慢于 InfluxDB，短样本热宽查询亦出现波动，不声称每个读场景都无退化。当前目标是大库连续读写性能、精确结果、内存安全及运行中合并稳定性。
+
+### 发布候选补强：更大历史、重复写入及内存安全
+
+4 GiB 逻辑 fixture 的 70,118 块元数据估算约 41MiB（包括 Series 索引预算）。如果仅把历史时长按同一合成模式等比例增加，20 GiB 逻辑约 2.59 亿点、35 万块；100 GiB 逻辑约 12.94 亿点、175 万块，旧的无界驻留元数据可能达约 1GiB。这是按本 fixture 的压缩/分块模式外推，不是实站物理容量、启动时间或吞吐量承诺。
+
+- **重叠 COUNT**：原时间戳 fallback 会将所有历史块解码后保留在全库 HashSet 中。现先拍摄活动缓冲、按 series/field 的相交区间建立计划；单块且无缓冲重叠时流式解码并直接算 distinct，不保留整库集合；相连重叠区间（含部分时间窗和缓冲覆盖）按查询内存预算分批精确去重。规划/解码/集合内存保守计入查询预算，一个病态巨大重叠区间超预算时明确返回 memory limit，不以 OOM 或静默重复计数作为代价。保留 CRC、LWW、纳秒时间戳、旧格式顺序读取和删除语义。
+- **元数据驻留**：默认估算预算 256MiB，`Storage.MaxSegmentMetadataCacheBytes` 可调，0 禁用保留；超预算的段仍被完整恢复及读取，RP 标记不完整，查询按段过滤所有目标 Series，不使用部分索引。正常 compaction 移除替换段及空索引记录；尚未引入自动 LRU 淘汰，超过预算的旧历史可能需要重复读取 footer。通过 stats/vars/metrics 观察预算及不完整 RP 数，避免把估算值当成整个进程 RSS 硬限制。
+- **并发保护**：正值 `Storage.MaxConcurrentQueries` 现在覆盖独立服务端 SELECT（含普通、分块、快速原始查询），在持有 segment lease 前排队，取消/超时释放名额，嵌套读不重新排队；0 保留默认。16 客户端、显式上限 8 的 120 秒测试与默认无限制入口的前次测试相比，写 ACK 18,443→20,235 点/秒、查询 QPS 22.6→17.2，历史宽 P95 1915→2273ms，显示限流可让出部分写入能力但增加排队延迟，并非所有场景越小越好。两次健康失败都为 0；按业务写入 SLA 和查询长尾选择配置。
+- **查询正确性**：标签索引已解析出空 Series 集合时，活动/刷盘缓冲也必须按空集合返回，避免无匹配标签的 count/sum 误算全部缓冲记录。相交谓词、多 Series 同段、迟到覆盖、删除和重启均有回归。
+
+#### 精确最终源码的重叠与预算验收
+
+在 51,765,860 历史点的独立复制库内，按同样的时间戳写入 4977 个覆盖值，点数必须保持不变。查询内存预算显式设为 128MiB；比较之前的时间戳全库集合实现与最终分批版本。启动、COUNT、覆盖后的原始值及重启 COUNT/原始值全部核对，源文件 SHA256 未改变：
+
+| 指标 | 改造前（紧凑索引版） | 最终版默认元数据预算 | 最终版 8MiB 元数据预算 |
+|---|---:|---:|---:|
+| 重叠 COUNT (ms) | 8741.7 | 1527.9 | 1365.3 |
+| 进程采样峰值 RSS MiB | 2550.1 | 484.7 | 468.2 |
+| COUNT 估算查询峰值 bytes | 未计入完整集合 | 134,203,376 | 134,203,376 |
+| 元数据估算驻留 bytes | 无界 | 42,966,594 | 6,129,076 |
+| 标记不完整的 RP | — | 0 | 1 |
+| 重启后重叠 COUNT (ms) | 5166.2 | 1725.6 | 1804.5 |
+| 重启后实际 distinct 点数 | 51,765,860 | 51,765,860 | 51,765,860 |
+
+查询内存预算控制估算的单次工作集合，不包含整个进程运行时、共享缓存等；旧版实际 RSS 约 2.49GiB，即使配置了 128MiB 也没有正确限制该 fallback。最终版同时减少内存与耗时，8MiB 是故意施压而非建议默认值。最终源码另行复验 8 路、90 秒、4GiB：19.46 QPS、22,746 ACK 点/秒，历史宽 P95/P99 1130.2/1297.9ms、RSS 峰值 1140MiB，运行中 3 次合并，存储失败/查询超时为 0，结束后 COUNT 311.4ms、重启核对 53,831,516 点。相较旧版等时 8 路，QPS 本轮低约 7%，P99 仍改善，写入小幅波动，属共享环境的一次压力复验；不承诺每轮吞吐或 RSS 都改善。
+
+同时回归旧 1GiB/2000 Series 只读场景，精确最终版与 8a30ce6 对照一轮：冷宽 182.7→140.8ms，热宽（索引暖后）31.3→25.4ms，旋转宽 P50 120.9→64.1ms，单 Series 全量热 5.22→4.94ms；源文件及查询结果全通过。样本较少，不能当作生产长期尾延迟保证。
+
+复现主要场景：
+
+```bash
+# 两端分别独立生成完全相同的 4GiB 逻辑 fixture（--keep 保留停止态目录）
+Storage__CompactionBlockPoints=1024 python scripts/industrial-storage-bench.py \
+  --engine mini --binary /path/to/MiniInflux --series 5000 --samples 10400 \
+  --batch-samples 4 --work-root /path/to/bench --output /path/to/mini.json --keep
+python scripts/industrial-storage-bench.py --engine influx --binary /path/to/influxd \
+  --series 5000 --samples 10400 --batch-samples 4 --work-root /path/to/bench \
+  --output /path/to/influx.json --keep
+
+Storage__CompactionBlockPoints=1024 python scripts/industrial-scale-bench.py \
+  --baseline /path/to/old/MiniInflux --candidate /path/to/new/MiniInflux \
+  --influx /path/to/influxd --mini-fixture /path/to/industrial-bench-mini \
+  --influx-fixture /path/to/industrial-bench-influx --work-root /path/to/bench \
+  --output /path/to/scale.json --series 5000 --samples 10400 --live-count-sweeps 3
+
+Storage__CompactionBlockPoints=1024 python scripts/industrial-count-overlap-bench.py \
+  --baseline /path/to/old/MiniInflux --candidate /path/to/new/MiniInflux \
+  --fixture /path/to/industrial-bench-mini --work-root /path/to/bench \
+  --output /path/to/overlap.json --series 5000 --samples 10400 \
+  --memory-mib 128 --metadata-budget-mib 256
+```
+
+#### 发布前验收结论（本地）
+
+- 692 项 .NET/xUnit 全通过（无失败/跳过）；既有 OfflineRepackTests 的 xUnit2031 建议警告仍在，不影响测试。
+- 精确最终源码 Linux x64 Native AOT 服务端和 CLI 实际发布构建成功，原生 ELF 运行；现有 `release-smoke.py` 验证 0.11.0 版本的两种可执行文件通过。
+- 官方 InfluxDB 1.12.4 portable 备份、原生 CLI 导入、源备份 SHA256、删除、RP、标签、纳秒/字段类型和 14 万点历史布局查询全部通过；目标非空/破损 gzip 正确拒绝。
+- 4 GiB/5000 点源数据、混合并发、重叠 COUNT、受限元数据、重启与旧 1 GiB 回归均在已验证范围无发布阻塞。未改文件格式、压缩策略、WAL 默认值或发布版本号。
+- 真实 21.2GB 物理数据、百 GB 及多小时/日压测仍需要实站验收；启动仍需逐段读取 footer（保留内存有界不等于启动时间恒定），大范围无界查询仍受每查询内存/超时约束。建议作为下一版本候选进入常规发布流程，CI 及 Windows/Linux 正式打包冒烟全通过后再发布，不能把本机 Linux 测试替代 Windows 包验收。

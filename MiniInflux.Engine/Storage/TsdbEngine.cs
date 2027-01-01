@@ -42,9 +42,10 @@ public class TsdbEngine : IDisposable
     }
 
     private sealed record IndexedSegmentMetadata(List<SegmentColumnMeta> Metas, bool UsedFooter);
-    private sealed record CachedSegmentMetadata(List<SegmentColumnMeta> Metas, bool UsedFooter)
+    private sealed record CachedSegmentMetadata(List<SegmentColumnMeta> Metas, bool UsedFooter, long Bytes)
     {
         public volatile bool Indexed;
+        public string? IndexedDbRp;
     }
 
     private readonly string _root;
@@ -85,6 +86,13 @@ public class TsdbEngine : IDisposable
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, CachedSegmentMetadata> _segmentMetadataCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(string DbRp, string Measurement, string Tags), System.Collections.Concurrent.ConcurrentDictionary<string, IndexedSegmentMetadata>> _segmentMetadataBySeries = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _segmentMetadataIndexReady = new(StringComparer.Ordinal);
+    // A capped admission must never advertise an incomplete series index as
+    // complete. Keep already admitted immutable files until normal compaction
+    // or catalog invalidation; large RPs fall back to footer reads.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _segmentMetadataIndexIncomplete = new(StringComparer.Ordinal);
+    private readonly object _segmentMetadataBudgetGate = new();
+    private readonly long _maxSegmentMetadataCacheBytes;
+    private long _segmentMetadataCacheBytes;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, List<BufferedPoint>> _buf = new(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Dictionary<SeriesKey, List<BufferedPoint>>> _bufBySeries = new(StringComparer.Ordinal);
     // Bounds are maintained under the same per-RP lock as the list. Keep the
@@ -155,8 +163,10 @@ public class TsdbEngine : IDisposable
         bool walSyncOnWrite = false,
         bool deferMaintenance = false,
         int compactionBlockPoints = 8192,
-        int readDecodeParallelism = 1)
+        int readDecodeParallelism = 1, long maxSegmentMetadataCacheBytes = 256L << 20)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxSegmentMetadataCacheBytes);
+        _maxSegmentMetadataCacheBytes = maxSegmentMetadataCacheBytes;
         ArgumentOutOfRangeException.ThrowIfLessThan(readDecodeParallelism, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(readDecodeParallelism, 8);
         _readDecodeParallelism = readDecodeParallelism;
@@ -300,7 +310,8 @@ public class TsdbEngine : IDisposable
                         var read = SegmentReader.ReadMetadataWithInfo(segFile, strings);
                         if (read.UsedFooter) result.FooterSegments++;
                         Interlocked.Increment(ref _metadataCacheMisses);
-                        PublishSegmentMetadata(db, shardRp, segFile, read.Metadata, read.UsedFooter);
+                        if (!PublishSegmentMetadata(db, shardRp, segFile, read.Metadata, read.UsedFooter))
+                            incompleteRps.Add(shardRp);
                         foreach (var m in read.Metadata)
                         {
                             recoveredSeries.Add(new SeriesKey(m.Measurement, m.TagsCanonical));
@@ -334,7 +345,7 @@ public class TsdbEngine : IDisposable
                 _schema.RecoverFromSegments(db, measurement, fields.Select(f => (f.Key, f.Value)));
             foreach (var rp in _manifest.ListRetentionPolicies(db))
                 if (!incompleteRps.Contains(rp.Name))
-                    _segmentMetadataIndexReady[K(db, rp.Name)] = 0;
+                    TryMarkMetadataIndexReady(K(db, rp.Name));
         }
 
         _schema.SaveIfDirty();
@@ -2151,31 +2162,61 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
     {
         min = ApplyRetentionMin(db, rp, min);
         using var segmentRead = AcquireSegmentRead(cancellationToken);
-        if (meas != null && allowedTagsCanonical != null)
+        long retainedMetadataBytes = 0;
+        // Conservative retained-record charge, including names. File-level
+        // cache admission and per-query selection have independent budgets.
+        void Charge(SegmentColumnMeta m)
         {
-            var indexed = new Dictionary<string, IndexedSegmentMetadata>(StringComparer.OrdinalIgnoreCase);
+            var bytes = 384L + 2L * (m.Measurement.Length + m.TagsCanonical.Length + m.Field.Length);
+            CheckStreamMemoryBudget(Interlocked.Add(ref retainedMetadataBytes, bytes));
+        }
+        if (meas != null && allowedTagsCanonical != null
+            && (allowedTagsCanonical.Count <= 1 || _segmentMetadataIndexReady.ContainsKey(K(db, rp))))
+        {
+            // Only a complete RP index can answer directly. On a capped RP,
+            // scan each file once and filter all selected tags together below
+            // instead of rereading uncached footers for every selected series.
+            // Many selected series may live in one physical segment. Keep
+            // every series' metadata, while counting each file only once.
+            // Assigning by path alone used to overwrite all but one series.
+            var files = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            var indexedResult = new List<SegmentColumnMeta>();
             foreach (var tags in allowedTagsCanonical)
                 foreach (var (path, metadata) in EnumerateSeriesSegmentMetadata(db, rp, meas, tags, min, max, cancellationToken))
-                    indexed[path] = metadata;
-
-            var indexedResult = indexed.Values
-                .SelectMany(metadata => metadata.Metas)
-                .Where(m => (!min.HasValue || m.MaxTime >= min.Value)
-                    && (!max.HasValue || m.MinTime <= max.Value)
-                    && (requestedFields == null || requestedFields.Contains(m.Field)))
-                .ToList();
-            return new SegmentMetadataQueryResult(indexedResult, indexed.Values.Count(metadata => metadata.UsedFooter), indexed.Values.Count(metadata => !metadata.UsedFooter));
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    files[path] = metadata.UsedFooter;
+                    foreach (var m in metadata.Metas)
+                        if ((!min.HasValue || m.MaxTime >= min.Value)
+                            && (!max.HasValue || m.MinTime <= max.Value)
+                            && (requestedFields == null || requestedFields.Contains(m.Field)))
+                        {
+                            Charge(m);
+                            indexedResult.Add(m);
+                        }
+                }
+            return new SegmentMetadataQueryResult(indexedResult, files.Values.Count(usedFooter => usedFooter),
+                files.Values.Count(usedFooter => !usedFooter));
         }
 
         var reads = new System.Collections.Concurrent.ConcurrentBag<(IReadOnlyList<SegmentColumnMeta> Metas, bool UsedFooter)>();
         Parallel.ForEach(
             ListReadableSegments(db, rp, min, max),
-            new ParallelOptions { CancellationToken = cancellationToken, MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) },
+            new ParallelOptions { CancellationToken = cancellationToken,
+                MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount,
+                    _segmentMetadataIndexIncomplete.ContainsKey(K(db, rp)) ? 4 : 8) },
             segment =>
             {
                 try
                 {
-                    reads.Add(ReadSegmentMetadataCached(segment.SegPath, db, rp));
+                    var read = ReadSegmentMetadataCached(segment.SegPath, db, rp);
+                    var filtered = read.Metas.Where(m => (meas == null || m.Measurement == meas)
+                        && (!min.HasValue || m.MaxTime >= min.Value)
+                        && (!max.HasValue || m.MinTime <= max.Value)
+                        && (requestedFields == null || requestedFields.Contains(m.Field))
+                        && (allowedTagsCanonical == null || allowedTagsCanonical.Contains(m.TagsCanonical))).ToList();
+                    foreach (var meta in filtered) Charge(meta);
+                    reads.Add((filtered, read.UsedFooter));
                 }
                 catch (InvalidDataException) { }
                 catch (FileNotFoundException) { }
@@ -2188,22 +2229,37 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         {
             if (metadata.UsedFooter) footerHits++;
             else fullReads++;
-            result.AddRange(metadata.Metas
-                .Where(m => (meas == null || m.Measurement == meas)
-                    && (!min.HasValue || m.MaxTime >= min.Value)
-                    && (!max.HasValue || m.MinTime <= max.Value)
-                    && (requestedFields == null || requestedFields.Contains(m.Field))
-                    && (allowedTagsCanonical == null || allowedTagsCanonical.Contains(m.TagsCanonical))));
+            result.AddRange(metadata.Metas);
         }
         return new SegmentMetadataQueryResult(result, footerHits, fullReads);
     }
 
-    public sealed record PointCountResult(Dictionary<string, long> FieldCounts, long MaxTimestampNs, long ScannedPoints);
+    public sealed record PointCountResult(Dictionary<string, long> FieldCounts, long MaxTimestampNs,
+        long ScannedPoints, long PeakEstimatedBytes = 0);
+
+    private sealed class CountBlockPlan(SegmentColumnMeta meta)
+    {
+        public readonly SegmentColumnMeta Meta = meta;
+        public CountOverlapCluster? Cluster;
+    }
+
+    private sealed record CountSegmentPlan(string Path, Dictionary<int, CountBlockPlan> Blocks);
+
+    private sealed class CountOverlapCluster(string field, int blockCount, long upperPoints, List<long> buffered)
+    {
+        public readonly string Field = field;
+        public readonly long UpperPoints = upperPoints;
+        public readonly List<long> Buffered = buffered;
+        public int Remaining = blockCount;
+        public int Batch;
+        public HashSet<long>? Timestamps;
+    }
 
     /// <summary>
-    /// Count non-null field values per field using timestamp-only reads (skips value block decoding).
-    /// This is a fast fallback when the metadata-based aggregate pushdown fails due to overlapping
-    /// segments or missing stats. It avoids the expensive field-value decoding that ReadAllPoints performs.
+    /// Exact COUNT fallback when metadata aggregation cannot prove disjointness.
+    /// Decode timestamps only; isolated blocks are counted and discarded one at
+    /// a time. Only genuinely overlapping segment/buffer ranges need a timestamp
+    /// union, and those clusters are processed in memory-budgeted batches.
     /// </summary>
     public PointCountResult? CountPointsByField(
         string db, string rp, string? measurement, long? min, long? max,
@@ -2212,109 +2268,265 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
     {
         min = ApplyRetentionMin(db, rp, min);
         using var segmentRead = AcquireSegmentRead(cancellationToken);
+        _queryGate.Wait(cancellationToken);
+        try
+        {
+            return CountTimestampRanges(db, rp, measurement, min, max, requestedFields, allowedTagsCanonical, cancellationToken);
+        }
+        finally { _queryGate.Release(); }
+    }
+
+    private PointCountResult? CountTimestampRanges(string db, string rp, string? measurement, long? min, long? max,
+        HashSet<string>? requestedFields, HashSet<string>? allowedTagsCanonical, CancellationToken cancellationToken)
+    {
         var hasTombstones = _tombstones.HasTombstones(db);
-        var segments = ListReadableSegments(db, rp, min, max);
-
-        // Read timestamps from segments in parallel; value blocks are skipped.
-        var bag = new System.Collections.Concurrent.ConcurrentBag<List<SegmentTimestampColumn>>();
-
-        if (segments.Count > 0)
+        // Snapshot compact rows BEFORE listing segments. A concurrent flush
+        // can publish afterwards (deduplicated by overlap planning), but
+        // cannot make acknowledged rows disappear between the two snapshots.
+        var key = K(db, rp);
+        var buffered = new List<BufferedPoint>();
+        var lk = GetLock(key);
+        lk.EnterReadLock();
+        try
         {
-            Parallel.ForEach(segments, new ParallelOptions
+            foreach (var point in BufferedCandidates(key, measurement, allowedTagsCanonical, min, max))
             {
-                CancellationToken = cancellationToken,
-                MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8)
-            }, segment =>
-            {
-                try
-                {
-                    // Use cached metadata to skip segments that have no matching columns.
-                    var metas = ReadSegmentMetadataCached(segment.SegPath).Metas;
-                    var hasMatch = metas.Any(m =>
-                        (measurement == null || m.Measurement == measurement)
-                        && (!min.HasValue || m.MaxTime >= min.Value)
-                        && (!max.HasValue || m.MinTime <= max.Value)
-                        && (requestedFields == null || requestedFields.Contains(m.Field))
-                        && (allowedTagsCanonical == null || allowedTagsCanonical.Contains(m.TagsCanonical)));
-
-                    if (!hasMatch) return;
-
-                    var tsColumns = SegmentReader.ReadSegmentTimestampsOnly(
-                        segment.SegPath, requestedFields, measurement, min, max, allowedTagsCanonical);
-                    bag.Add(tsColumns);
-                }
-                catch (InvalidDataException) { }
-                catch (FileNotFoundException) { }
-            });
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!Match(point, measurement, min, max)) continue;
+                buffered.Add(point);
+                if ((buffered.Count & 1023) == 0) CheckStreamMemoryBudget(buffered.Count * 16L);
+            }
         }
+        finally { lk.ExitReadLock(); }
 
-        // Merge timestamps per (measurement, tags, field) using HashSet for last-write-wins deduplication.
-        var fieldTsMap = new Dictionary<(string Measurement, string Tags, string Field), HashSet<long>>();
-        var maxTime = 0L;
+        // Account conservatively for List spare capacity and per-key/hash
+        // overhead. No materialized Point/field dictionaries are needed.
+        long planningBytes = 512 + buffered.Count * 16L;
+        var peakBytes = planningBytes;
+        CheckStreamMemoryBudget(planningBytes);
+        var bufferByField = new Dictionary<(string Measurement, string Tags, string Field), HashSet<long>>();
+        var groups = new Dictionary<(string Measurement, string Tags, string Field), List<CountBlockPlan>>();
+        var totals = new Dictionary<string, long>(StringComparer.Ordinal);
         long scannedPoints = 0;
-
-        foreach (var columns in bag)
+        long maxTime = 0;
+        void AddTotal(string field, long count)
         {
-            foreach (var col in columns)
-            {
-                // Apply tombstone filtering.
-                var timestamps = col.Timestamps;
-                if (hasTombstones)
-                {
-                    if (_tombstones.IsColumnDeleted(db, col.Measurement, col.TagsCanonical, col.MinTime, col.MaxTime, rp))
-                        continue;
-                    timestamps = _tombstones.FilterTimestampsDeleted(db, col.Measurement, col.TagsCanonical, col.Timestamps, rp);
-                }
-
-                if (timestamps.Count == 0) continue;
-
-                var key = (col.Measurement, col.TagsCanonical, col.Field);
-                if (!fieldTsMap.TryGetValue(key, out var tsSet))
-                {
-                    tsSet = new HashSet<long>();
-                    fieldTsMap[key] = tsSet;
-                }
-
-                foreach (var ts in timestamps)
-                {
-                    tsSet.Add(ts);
-                    if (ts > maxTime) maxTime = ts;
-                }
-
-                scannedPoints += timestamps.Count;
-            }
+            if (count > 0) totals[field] = checked(totals.GetValueOrDefault(field) + count);
         }
 
-        // Add buffered points (newest writes that haven't been flushed to segments yet).
-        var bufferPoints = ReadBufferedPoints(db, rp, measurement, min, max, requestedFields, allowedTagsCanonical);
-        foreach (var p in bufferPoints)
+        foreach (var p in buffered)
         {
-            var tags = SeriesKey.From(p).TagsCanonical;
-            if (p.TimestampNs > maxTime) maxTime = p.TimestampNs;
-
-            foreach (var field in p.Fields.Keys)
-            {
-                if (requestedFields != null && !requestedFields.Contains(field))
-                    continue;
-                var key = (p.Measurement, tags, field);
-                if (!fieldTsMap.TryGetValue(key, out var tsSet))
-                {
-                    tsSet = new HashSet<long>();
-                    fieldTsMap[key] = tsSet;
-                }
-                tsSet.Add(p.TimestampNs);
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            var ts = p.Compact.TimestampNs;
+            var meas = p.Series.Measurement;
+            var tags = p.SeriesKey.TagsCanonical;
+            if (hasTombstones && _tombstones.IsColumnDeleted(db, meas, tags, ts, ts, rp)) continue;
+            maxTime = Math.Max(maxTime, ts);
             scannedPoints++;
+            for (var i = 0; i < p.Series.FieldNames.Length; i++)
+            {
+                if (!p.Compact.Values[i].HasValue) continue;
+                var field = p.Series.FieldNames[i];
+                if (requestedFields != null && !requestedFields.Contains(field)) continue;
+                var identity = (meas, tags, field);
+                if (!bufferByField.TryGetValue(identity, out var times))
+                {
+                    bufferByField[identity] = times = [];
+                    planningBytes += 192;
+                }
+                if (times.Add(ts)) planningBytes += 96; // set plus later sorted/buffer lists
+                CheckStreamMemoryBudget(planningBytes);
+            }
+        }
+        buffered.Clear();
+
+        var plans = new List<CountSegmentPlan>();
+        long blockScratch = 0;
+        foreach (var (path, _) in ListReadableSegments(db, rp, min, max))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            IReadOnlyList<SegmentColumnMeta> metas;
+            try { metas = ReadSegmentMetadataCached(path).Metas; }
+            catch (InvalidDataException) { continue; }
+            catch (FileNotFoundException) { continue; }
+
+            var blocks = new Dictionary<int, CountBlockPlan>();
+            for (var i = 0; i < metas.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var m = metas[i];
+                if ((measurement != null && m.Measurement != measurement)
+                    || (min.HasValue && m.MaxTime < min.Value)
+                    || (max.HasValue && m.MinTime > max.Value)
+                    || (requestedFields != null && !requestedFields.Contains(m.Field))
+                    || (allowedTagsCanonical != null && !allowedTagsCanonical.Contains(m.TagsCanonical)))
+                    continue;
+                if (m.PointCount < 0 || m.MinTime > m.MaxTime) throw new InvalidDataException("invalid count metadata");
+                // Decoder, bounds/tombstone slices and (rare unsorted legacy
+                // block) an exact distinct set may coexist for one block.
+                // Reserve conservatively before reading any selected block.
+                blockScratch = Math.Max(blockScratch, 512 + 112L * m.PointCount);
+                var identity = (m.Measurement, m.TagsCanonical, m.Field);
+                if (!groups.TryGetValue(identity, out var refs))
+                {
+                    groups[identity] = refs = [];
+                    planningBytes += 192;
+                }
+                var block = new CountBlockPlan(m);
+                blocks.Add(i, block);
+                refs.Add(block);
+                // The plan holds the metadata itself if the shared cache could
+                // not admit this file. Include strings/stats plus plan and
+                // dictionary/list/ordinal storage conservatively.
+                planningBytes += 512L + 2L * (m.Measurement.Length + m.TagsCanonical.Length + m.Field.Length);
+                CheckStreamMemoryBudget(planningBytes + blockScratch);
+            }
+            if (blocks.Count > 0) plans.Add(new CountSegmentPlan(path, blocks));
         }
 
-        // Aggregate unique timestamp counts per field.
-        var result = new Dictionary<string, long>(StringComparer.Ordinal);
-        foreach (var group in fieldTsMap.GroupBy(kv => kv.Key.Field, StringComparer.Ordinal))
-            result[group.Key] = group.Sum(kv => (long)kv.Value.Count);
+        var clusters = new List<CountOverlapCluster>();
+        foreach (var (identity, refs) in groups)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            refs.Sort(static (a, b) => a.Meta.MinTime.CompareTo(b.Meta.MinTime));
+            var bufferTimes = bufferByField.TryGetValue(identity, out var bufferSet)
+                ? bufferSet.Order().ToList() : [];
+            var bi = 0;
+            for (var start = 0; start < refs.Count;)
+            {
+                var rangeMin = refs[start].Meta.MinTime;
+                var rangeMax = refs[start].Meta.MaxTime;
+                long upper = refs[start].Meta.PointCount;
+                var end = start + 1;
+                // Form transitive overlap clusters within exactly one
+                // measurement/series/field. Touching endpoints also overlap.
+                while (end < refs.Count && refs[end].Meta.MinTime <= rangeMax)
+                {
+                    rangeMax = Math.Max(rangeMax, refs[end].Meta.MaxTime);
+                    upper = checked(upper + refs[end].Meta.PointCount);
+                    end++;
+                }
+                var outside = bi;
+                while (bi < bufferTimes.Count && bufferTimes[bi] < rangeMin) bi++;
+                AddTotal(identity.Field, bi - outside);
+                var inside = bi;
+                while (bi < bufferTimes.Count && bufferTimes[bi] <= rangeMax) bi++;
+                var bufferCount = bi - inside;
+                if (end - start > 1 || bufferCount > 0)
+                {
+                    var cluster = new CountOverlapCluster(identity.Field, end - start,
+                        checked(upper + bufferCount), bufferTimes.GetRange(inside, bufferCount));
+                    clusters.Add(cluster);
+                    for (var i = start; i < end; i++) refs[i].Cluster = cluster;
+                    planningBytes += 192;
+                    CheckStreamMemoryBudget(planningBytes + blockScratch);
+                }
+                // Single block and no buffered overlap: decode/count directly,
+                // without ever retaining a database-wide set of timestamps.
+                start = end;
+            }
+            AddTotal(identity.Field, bufferTimes.Count - bi);
+        }
+        // Buffer-only series never overlap a disk block.
+        foreach (var (identity, times) in bufferByField)
+            if (!groups.ContainsKey(identity)) AddTotal(identity.Field, times.Count);
+        bufferByField.Clear();
+        groups.Clear();
 
-        if (result.Count == 0) return null;
+        // Each overlapping cluster is an independent union. Use bounded
+        // batches when a collection of clusters cannot safely coexist.
+        // 64 B/possible point conservatively covers HashSet storage/spare
+        // capacity. A single pathological cluster is rejected explicitly
+        // rather than allocating until the process runs out of memory.
+        CheckStreamMemoryBudget(planningBytes + blockScratch);
+        var allowance = _maxQueryMemoryBytes - planningBytes - blockScratch;
+        var batch = 0;
+        long batchBytes = 0;
+        foreach (var cluster in clusters)
+        {
+            var estimated = checked(64L * cluster.UpperPoints);
+            CheckStreamMemoryBudget(planningBytes + blockScratch + estimated);
+            if (batchBytes + estimated > allowance)
+            {
+                batch++;
+                batchBytes = 0;
+            }
+            cluster.Batch = batch;
+            batchBytes += estimated;
+            peakBytes = Math.Max(peakBytes, planningBytes + blockScratch + batchBytes);
+        }
+        peakBytes = Math.Max(peakBytes, planningBytes + blockScratch);
 
-        return new PointCountResult(result, maxTime, scannedPoints);
+        for (var currentBatch = 0; currentBatch <= batch; currentBatch++)
+        {
+            foreach (var plan in plans)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var selected = new HashSet<int>();
+                foreach (var (ordinal, block) in plan.Blocks)
+                    if ((block.Cluster?.Batch ?? 0) == currentBatch) selected.Add(ordinal);
+                if (selected.Count == 0) continue;
+                var seen = 0;
+                foreach (var (ordinal, column) in SegmentReader.EnumerateTimestampColumns(plan.Path, requestedFields,
+                    measurement, min, max, allowedTagsCanonical, selected, cancellationToken))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!plan.Blocks.TryGetValue(ordinal, out var block) ||
+                        block.Meta.Measurement != column.Measurement || block.Meta.TagsCanonical != column.TagsCanonical ||
+                        block.Meta.Field != column.Field || block.Meta.MinTime != column.MinTime ||
+                        block.Meta.MaxTime != column.MaxTime)
+                        throw new InvalidDataException("count block metadata changed during read");
+                    seen++;
+                    var timestamps = column.Timestamps;
+                    if (hasTombstones)
+                        timestamps = _tombstones.FilterTimestampsDeleted(db, column.Measurement,
+                            column.TagsCanonical, timestamps, rp);
+                    scannedPoints += timestamps.Count;
+                    if (block.Cluster is { } cluster)
+                    {
+                        cluster.Timestamps ??= new HashSet<long>(cluster.Buffered);
+                        foreach (var ts in timestamps)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            cluster.Timestamps.Add(ts);
+                            maxTime = Math.Max(maxTime, ts);
+                        }
+                        if (--cluster.Remaining == 0)
+                        {
+                            AddTotal(cluster.Field, cluster.Timestamps.Count);
+                            cluster.Timestamps = null;
+                        }
+                    }
+                    else if (timestamps.Count != 0)
+                    {
+                        // Writer-produced blocks are sorted; retain exact
+                        // distinct behavior even for legacy out-of-order data.
+                        long distinct = 1;
+                        var ordered = true;
+                        maxTime = Math.Max(maxTime, timestamps[0]);
+                        for (var i = 1; i < timestamps.Count; i++)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var ts = timestamps[i];
+                            maxTime = Math.Max(maxTime, ts);
+                            if (ts < timestamps[i - 1]) ordered = false;
+                            if (ts != timestamps[i - 1]) distinct++;
+                        }
+                        if (!ordered)
+                            distinct = timestamps.ToHashSet().Count;
+                        AddTotal(column.Field, distinct);
+                    }
+                }
+                // Don't report a partial count after an I/O/structural change
+                // during enumeration. A previously quarantined segment was
+                // excluded when the plan was built.
+                if (seen != selected.Count) throw new InvalidDataException("incomplete count segment scan");
+            }
+        }
+
+        if (clusters.Any(c => c.Remaining != 0))
+            throw new InvalidDataException("incomplete count overlap cluster");
+        return totals.Count == 0 ? null : new PointCountResult(totals, maxTime, scannedPoints, peakBytes);
     }
 
     public CompactionStatsSnapshot GetCompactionStats() => _compactor.GetStats();
@@ -2779,8 +2991,9 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
             Interlocked.Increment(ref _metadataCacheHits);
             if (db != null && rp != null && !cached.Indexed)
             {
-                IndexSegmentMetadata(db, rp, path, cached.Metas, cached.UsedFooter);
-                cached.Indexed = true;
+                lock (_segmentMetadataBudgetGate)
+                    if (_segmentMetadataCache.TryGetValue(path, out var current) && !current.Indexed)
+                        IndexCachedSegmentMetadata(db, rp, path, current);
             }
             return (cached.Metas, cached.UsedFooter);
         }
@@ -2804,6 +3017,7 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
             yield break;
         }
 
+        var complete = true;
         foreach (var (path, _) in ListReadableSegments(db, rp, min, max))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -2813,13 +3027,35 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
                 var read = ReadSegmentMetadataCached(path, db, rp);
                 metadata = new IndexedSegmentMetadata(read.Metas.Where(m => m.Measurement == measurement && m.TagsCanonical == tagsCanonical).ToList(), read.UsedFooter);
             }
-            catch (InvalidDataException) { continue; }
-            catch (FileNotFoundException) { continue; }
+            catch (InvalidDataException) { complete = false; continue; }
+            catch (FileNotFoundException) { complete = false; continue; }
             if (metadata.Metas.Count > 0) yield return (path, metadata);
         }
 
-        if (!min.HasValue && !max.HasValue)
-            _segmentMetadataIndexReady[dbRp] = 0;
+        if (complete && !min.HasValue && !max.HasValue)
+            TryMarkMetadataIndexReady(dbRp);
+    }
+
+    private void TryMarkMetadataIndexReady(string dbRp)
+    {
+        lock (_segmentMetadataBudgetGate)
+            if (!_segmentMetadataIndexIncomplete.ContainsKey(dbRp))
+                _segmentMetadataIndexReady[dbRp] = 0;
+    }
+
+    private void MarkMetadataIndexIncomplete(string dbRp)
+    {
+        _segmentMetadataIndexIncomplete[dbRp] = 0;
+        _segmentMetadataIndexReady.TryRemove(dbRp, out _);
+    }
+
+    // Called with the metadata budget lock. The weight charged on admission
+    // includes the future series index, even if first read without db/rp.
+    private void IndexCachedSegmentMetadata(string db, string rp, string path, CachedSegmentMetadata cached)
+    {
+        IndexSegmentMetadata(db, rp, path, cached.Metas, cached.UsedFooter);
+        cached.IndexedDbRp = K(db, rp);
+        cached.Indexed = true;
     }
 
     private void IndexSegmentMetadata(string db, string rp, string path, List<SegmentColumnMeta> metas, bool usedFooter)
@@ -2848,30 +3084,40 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
     private void InvalidateCompactedSegments(string db, string rp, IReadOnlyList<string> sources)
     {
         var dbRp = K(db, rp);
-        _segmentMetadataIndexReady.TryRemove(dbRp, out _);
-        foreach (var path in sources)
+        lock (_segmentMetadataBudgetGate)
         {
-            if (_segmentMetadataCache.TryRemove(path, out var cached))
+            _segmentMetadataIndexReady.TryRemove(dbRp, out _);
+            foreach (var path in sources) RemoveCachedSegmentMetadata(path);
+        }
+    }
+
+    private void RemoveCachedSegmentMetadata(string path)
+    {
+        if (!_segmentMetadataCache.TryRemove(path, out var cached)) return;
+        _segmentMetadataCacheBytes -= cached.Bytes;
+        if (cached.IndexedDbRp is not { } dbRp) return;
+        _segmentMetadataIndexReady.TryRemove(dbRp, out _);
+        foreach (var meta in cached.Metas)
+        {
+            var key = (dbRp, meta.Measurement, meta.TagsCanonical);
+            if (_segmentMetadataBySeries.TryGetValue(key, out var segments))
             {
-                foreach (var meta in cached.Metas)
-                    if (_segmentMetadataBySeries.TryGetValue((dbRp, meta.Measurement, meta.TagsCanonical), out var segments))
-                        segments.TryRemove(path, out _);
-            }
-            else
-            {
-                // A metadata index can be populated before the corresponding cache entry is
-                // published. Remove any remaining references without discarding unrelated RPs.
-                foreach (var entry in _segmentMetadataBySeries)
-                    if (entry.Key.DbRp == dbRp) entry.Value.TryRemove(path, out _);
+                segments.TryRemove(path, out _);
+                if (segments.IsEmpty) _segmentMetadataBySeries.TryRemove(key, out _);
             }
         }
     }
 
     private void InvalidateSegmentMetadataIndex()
     {
-        _segmentMetadataCache.Clear();
-        _segmentMetadataBySeries.Clear();
-        _segmentMetadataIndexReady.Clear();
+        lock (_segmentMetadataBudgetGate)
+        {
+            _segmentMetadataCache.Clear();
+            _segmentMetadataBySeries.Clear();
+            _segmentMetadataIndexReady.Clear();
+            _segmentMetadataIndexIncomplete.Clear();
+            _segmentMetadataCacheBytes = 0;
+        }
     }
 
     /// <summary>
@@ -2912,23 +3158,49 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         PublishSegmentMetadata(db, rp, path, metas, usedFooter);
     }
 
-    private void PublishSegmentMetadata(string? db, string? rp, string path, List<SegmentColumnMeta> metas, bool usedFooter)
+    private bool PublishSegmentMetadata(string? db, string? rp, string path, List<SegmentColumnMeta> metas, bool usedFooter)
     {
-        var cached = new CachedSegmentMetadata(metas, usedFooter);
-        if (db != null && rp != null)
+        lock (_segmentMetadataBudgetGate)
         {
-            IndexSegmentMetadata(db, rp, path, metas, usedFooter);
-            cached.Indexed = true;
+            if (_segmentMetadataCache.TryGetValue(path, out var existing))
+            {
+                if (db != null && rp != null && !existing.Indexed)
+                    IndexCachedSegmentMetadata(db, rp, path, existing);
+                return true;
+            }
+            // Conservative estimate of metadata/stats objects, strings,
+            // list capacity and per-series/path dictionary entries. Cap the
+            // retained state, not the source metadata needed to recover
+            // schema and series identities or answer a query.
+            long bytes = 256 + 2L * path.Length;
+            foreach (var m in metas)
+            {
+                bytes += 512L + 2L * (m.Measurement.Length + m.TagsCanonical.Length + m.Field.Length);
+                if (bytes > _maxSegmentMetadataCacheBytes - _segmentMetadataCacheBytes) break;
+            }
+            if (bytes > _maxSegmentMetadataCacheBytes - _segmentMetadataCacheBytes)
+            {
+                if (db != null && rp != null) MarkMetadataIndexIncomplete(K(db, rp));
+                return false;
+            }
+            var cached = new CachedSegmentMetadata(metas, usedFooter, bytes);
+            if (db != null && rp != null)
+                IndexCachedSegmentMetadata(db, rp, path, cached);
+            _segmentMetadataCache[path] = cached;
+            _segmentMetadataCacheBytes += bytes;
+            return true;
         }
-        _segmentMetadataCache[path] = cached;
     }
 
-    /// <pre>
-    /// Remove segment metadata from the cache when a segment is deleted (compaction).
-    /// </pre>
     internal void UnregisterSegmentMetadata(string path)
     {
-        _segmentMetadataCache.TryRemove(path, out _);
+        lock (_segmentMetadataBudgetGate) RemoveCachedSegmentMetadata(path);
+    }
+
+    public (long EstimatedBytes, long LimitBytes, int IncompleteRetentionPolicies) GetMetadataCacheBudgetStats()
+    {
+        lock (_segmentMetadataBudgetGate)
+            return (_segmentMetadataCacheBytes, _maxSegmentMetadataCacheBytes, _segmentMetadataIndexIncomplete.Count);
     }
 
     private static bool Match(BufferedPoint bp, string? m, long? min, long? max)
@@ -3761,6 +4033,9 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
     private IEnumerable<BufferedPoint> BufferedCandidates(string key, string? measurement,
         HashSet<string>? allowedTagsCanonical, long? min = null, long? max = null)
     {
+        // A resolved empty series set means no series, not an unrestricted
+        // scan. This matters for metadata aggregates over still-buffered data.
+        if (allowedTagsCanonical is { Count: 0 }) yield break;
         // A historical query should not walk every active or flushing point while holding
         // the RP read lock. Only skip whole generations when exact inclusive bounds prove
         // disjointness. Backdated writes widen the active bounds; missing bounds fail open.
@@ -3771,12 +4046,16 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
                 || OverlapsBuffer(bounds.Min, bounds.Max, min, max));
 
         // Yield the flushing generation first, then the active one, preserving LWW.
-        if (measurement == null || allowedTagsCanonical == null || allowedTagsCanonical.Count == 0)
+        if (measurement == null || allowedTagsCanonical == null)
         {
             if (hasFlushing)
-                foreach (var p in fg!.Points) yield return p;
+                foreach (var p in fg!.Points)
+                    if (allowedTagsCanonical == null || allowedTagsCanonical.Contains(p.SeriesKey.TagsCanonical))
+                        yield return p;
             if (hasActive)
-                foreach (var p in active!) yield return p;
+                foreach (var p in active!)
+                    if (allowedTagsCanonical == null || allowedTagsCanonical.Contains(p.SeriesKey.TagsCanonical))
+                        yield return p;
             yield break;
         }
 

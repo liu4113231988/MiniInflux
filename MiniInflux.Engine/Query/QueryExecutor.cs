@@ -88,22 +88,48 @@ public sealed class QueryExecutor
     private readonly int _maxQueryDurationMs;
     private readonly long _maxQueryMemoryBytes;
     private readonly bool _fairSegmentAdmission;
+    private readonly SemaphoreSlim? _requestGate;
     public QueryExecutor(
         int maxResponseRows = 100_000,
         int maxQueryPoints = 1_000_000,
         int maxQueryDurationMs = 0,
         long maxQueryMemoryBytes = 0,
-        bool fairSegmentAdmission = false)
+        bool fairSegmentAdmission = false,
+        int maxConcurrentQueries = 0)
     {
         _maxResponseRows = maxResponseRows;
         _maxQueryPoints = maxQueryPoints;
         _maxQueryDurationMs = maxQueryDurationMs;
         _maxQueryMemoryBytes = maxQueryMemoryBytes;
         _fairSegmentAdmission = fairSegmentAdmission;
+        // A positive server setting applies to independent SELECT requests,
+        // including the projected/aggregate fast paths. Zero retains the
+        // existing default, with the engine's separate slow-path guard.
+        if (maxConcurrentQueries > 0) _requestGate = new SemaphoreSlim(maxConcurrentQueries, maxConcurrentQueries);
     }
 
-    private IDisposable AcquireEntryRead(TsdbEngine engine, CancellationToken token) =>
-        _fairSegmentAdmission ? engine.AcquireQuerySegmentRead(token) : engine.AcquireSegmentRead(token);
+    private IDisposable AcquireEntryRead(TsdbEngine engine, CancellationToken token)
+    {
+        IDisposable Read() => _fairSegmentAdmission ? engine.AcquireQuerySegmentRead(token) : engine.AcquireSegmentRead(token);
+        if (_requestGate == null) return Read();
+        // Queue before holding a segment lease so a waiting request cannot
+        // impede publication. Timeout/cancel includes time waiting here.
+        _requestGate.Wait(token);
+        try { return new RequestReadLease(Read(), _requestGate); }
+        catch { _requestGate.Release(); throw; }
+    }
+
+    private sealed class RequestReadLease(IDisposable read, SemaphoreSlim gate) : IDisposable
+    {
+        private IDisposable? _read = read;
+        public void Dispose()
+        {
+            var lease = Interlocked.Exchange(ref _read, null);
+            if (lease == null) return;
+            try { lease.Dispose(); }
+            finally { gate.Release(); }
+        }
+    }
 
     public Task<QueryResponse> ExecuteAsync(TsdbEngine e, string? db, string q, CancellationToken cancellationToken = default, IReadOnlyDictionary<string, System.Text.Json.JsonElement>? queryParams = null)
         => Task.FromResult(ExecuteWithReport(e, db, q, cancellationToken, queryParams).Response);
@@ -1636,6 +1662,14 @@ public sealed class QueryExecutor
         if (items.Any(i => !IsSimpleStreamingAggregate(i) || (i.Field == "*" && i.Func != "count")))
             return null;
 
+        // Every streaming state already computes count/sum/min/max together.
+        // Several aggregate items over the same field can share that state:
+        // each value is visited once, in exactly the same chronological order.
+        var fields = items.Select(i => i.Field).Distinct(StringComparer.Ordinal).ToArray();
+        var fieldIndexes = fields.Select((field, index) => (field, index))
+            .ToDictionary(x => x.field, x => x.index, StringComparer.Ordinal);
+        var itemStateIndexes = items.Select(i => fieldIndexes[i.Field]).ToArray();
+        var stateBudgetPerGroup = 160L + 64L * fields.Length;
         var groups = new Dictionary<(string TagKey, long? BucketTime), StreamingAggregateGroup>();
         var scanned = 0;
         var projected = q.FieldFilters.Count == 0 && items.All(i => i.Field == items[0].Field && i.Field != "*")
@@ -1674,15 +1708,15 @@ public sealed class QueryExecutor
                         {
                             if (!groups.TryGetValue((partition.Key, bucket), out current))
                             {
-                                groups[(partition.Key, bucket)] = current = new StreamingAggregateGroup(items.Count);
-                                stateBytes += 160 + 64L * items.Count;
+                                groups[(partition.Key, bucket)] = current = new StreamingAggregateGroup(fields.Length);
+                                stateBytes += stateBudgetPerGroup;
                                 EnsureQueryMemoryLimit(inputBytes + stateBytes);
                             }
                             lastBucket = bucket;
                         }
                         current.MaxTime = Math.Max(current.MaxTime, ts);
                         if (value.AsDouble() is { } number)
-                            foreach (var state in current.States) state.Add(number);
+                            current.States[0].Add(number);
                     }
 
                     var cols = partition.ToList();
@@ -1748,17 +1782,17 @@ public sealed class QueryExecutor
                 var key = (tagKey, bucketTime);
                 if (!groups.TryGetValue(key, out var group))
                 {
-                    group = new StreamingAggregateGroup(items.Count);
+                    group = new StreamingAggregateGroup(fields.Length);
                     groups[key] = group;
-                    EnsureQueryMemoryLimit(groups.Count * (160L + 64L * items.Count));
+                    EnsureQueryMemoryLimit(groups.Count * stateBudgetPerGroup);
                 }
                 group.MaxTime = Math.Max(group.MaxTime, point.TimestampNs);
 
-                for (var i = 0; i < items.Count; i++)
+                for (var i = 0; i < fields.Length; i++)
                 {
-                    if (items[i].Field == "*")
+                    if (fields[i] == "*")
                         group.States[i].AddCount();
-                    else if (point.Fields.TryGetValue(items[i].Field, out var value) && value.AsDouble() is { } number)
+                    else if (point.Fields.TryGetValue(fields[i], out var value) && value.AsDouble() is { } number)
                         group.States[i].Add(number);
                 }
             }
@@ -1787,7 +1821,7 @@ public sealed class QueryExecutor
 
             var row = new List<object?> { key.BucketTime ?? group.MaxTime };
             for (var i = 0; i < items.Count; i++)
-                row.Add(group.States[i].Value(items[i].Func));
+                row.Add(group.States[itemStateIndexes[i]].Value(items[i].Func));
             series.Values.Add(row);
         }
 
@@ -1808,7 +1842,7 @@ public sealed class QueryExecutor
         report.RowsReturned = result.Sum(s => s.Values.Count);
         // Groups and output rows coexist until the result is returned.
         var resultBytes = EstimateQuerySeriesBytes(result);
-        var stateBytesEstimate = groups.Count * (160L + 64L * items.Count);
+        var stateBytesEstimate = groups.Count * stateBudgetPerGroup;
         report.PeakEstimatedMemoryBytes = Math.Max(report.PeakEstimatedMemoryBytes, stateBytesEstimate + resultBytes);
         EnsureQueryMemoryLimit(report.PeakEstimatedMemoryBytes);
         return result;
@@ -3809,7 +3843,8 @@ public sealed class QueryExecutor
                 (ReadPhaseProfile.Phase.VerifyCrc, "crc_verify"),
                 (ReadPhaseProfile.Phase.Payload, "column_payload"),
                 (ReadPhaseProfile.Phase.Decode, "column_decode"),
-                (ReadPhaseProfile.Phase.Aggregate, "projected_aggregate")
+                (ReadPhaseProfile.Phase.Aggregate, "projected_aggregate"),
+                (ReadPhaseProfile.Phase.OffsetIndexBuild, "offset_index_build")
             })
             {
                 rows.Add(new() { name + "_ms", phases.Milliseconds(phase) });
@@ -3817,6 +3852,7 @@ public sealed class QueryExecutor
             }
             rows.Add(new() { "timestamp_memo_hits", phases.Calls(ReadPhaseProfile.Phase.TimestampMemoHit) });
             rows.Add(new() { "value_memo_hits", phases.Calls(ReadPhaseProfile.Phase.ValueMemoHit) });
+            rows.Add(new() { "offset_index_block_reads", phases.Calls(ReadPhaseProfile.Phase.OffsetIndexBlock) });
         }
         if (!string.IsNullOrEmpty(innerReport.Error))
             rows.Add(new() { "error", innerReport.Error });
@@ -3875,7 +3911,7 @@ public sealed class QueryExecutor
         CancellationToken cancellationToken,
         QueryExecutionReport report)
     {
-        if (HasUnresolvedTagPredicates(q, seriesFilter)) return null;
+        if (HasUnresolvedTagPredicates(q, seriesFilter) || e.Tombstones.HasTombstones(db)) return null;
         var items = q.Select.Where(s => s.Func != "").ToList();
         if (items.Count == 0) return null;
         if (items.Any(item => item.IsCountDistinct)) return null;
@@ -3915,6 +3951,7 @@ public sealed class QueryExecutor
             row.Add(CalcPushdownValue(item.Func, item.Field, relevantMetas, dedupedBufferPoints));
         }
 
+        if (e.Tombstones.HasTombstones(db)) return null;
         report.UsedAggregatePushdown = true;
         return [new QuerySeries
         {
@@ -3963,6 +4000,7 @@ public sealed class QueryExecutor
         if (countResult == null) return null;
 
         report.ScannedPoints += countResult.ScannedPoints;
+        report.PeakEstimatedMemoryBytes = Math.Max(report.PeakEstimatedMemoryBytes, countResult.PeakEstimatedBytes);
         report.UsedAggregatePushdown = true;
 
         var row = new List<object?> { countResult.MaxTimestampNs };
@@ -3988,7 +4026,7 @@ public sealed class QueryExecutor
         QueryExecutionReport report,
         string resultMeasurement)
     {
-        if (HasUnresolvedTagPredicates(q, seriesFilter)) return null;
+        if (HasUnresolvedTagPredicates(q, seriesFilter) || e.Tombstones.HasTombstones(db)) return null;
         if (q.GroupByTags.Count == 0 || q.GroupByNs.HasValue || q.GroupByAllTags)
             return null;
 
@@ -4076,6 +4114,7 @@ public sealed class QueryExecutor
             });
         }
 
+        if (e.Tombstones.HasTombstones(db)) return null;
         report.UsedAggregatePushdown = true;
         return ApplySeriesWindow(result, q.SeriesOffset, q.SeriesLimit);
     }
@@ -4086,35 +4125,46 @@ public sealed class QueryExecutor
     static bool HasPotentialAggregateDuplicates(List<SegmentColumnMeta> metas, List<Point> bufferPoints, List<SelectItem> items)
     {
         var fields = items.Select(i => i.Field).Where(f => f != "*").ToHashSet(StringComparer.Ordinal);
-        foreach (var group in metas
-            .Where(m => fields.Contains(m.Field))
-            .GroupBy(m => (m.Measurement, m.TagsCanonical, m.Field)))
+        var byField = new Dictionary<(string Measurement, string Tags, string Field), List<SegmentColumnMeta>>();
+        foreach (var meta in metas)
         {
-            long? maxTime = null;
-            foreach (var meta in group.OrderBy(m => m.MinTime))
-            {
-                if (maxTime.HasValue && meta.MinTime <= maxTime.Value)
-                    return true;
-                maxTime = maxTime.HasValue ? Math.Max(maxTime.Value, meta.MaxTime) : meta.MaxTime;
-            }
+            if (!fields.Contains(meta.Field)) continue;
+            var key = (meta.Measurement, meta.TagsCanonical, meta.Field);
+            if (!byField.TryGetValue(key, out var ranges)) byField[key] = ranges = [];
+            ranges.Add(meta);
         }
 
+        foreach (var ranges in byField.Values)
+        {
+            ranges.Sort(static (a, b) => a.MinTime.CompareTo(b.MinTime));
+            for (var i = 1; i < ranges.Count; i++)
+                if (ranges[i].MinTime <= ranges[i - 1].MaxTime)
+                    return true;
+        }
+
+        // Buffered append-only writes usually don't overlap historical data.
+        // Never compare each buffered row against every block in the database.
+        // The ranges for a particular field/series are disjoint and sorted,
+        // so one lookup and an upper-bound search prove possible overlap.
         foreach (var point in bufferPoints)
         {
             var tags = ToCanonicalTagKey(point.Tags);
-            foreach (var field in fields)
+            foreach (var field in point.Fields.Keys)
             {
-                if (!point.Fields.ContainsKey(field))
+                if (!fields.Contains(field) || !byField.TryGetValue((point.Measurement, tags, field), out var ranges))
                     continue;
-                if (metas.Any(m => m.Measurement == point.Measurement
-                    && m.TagsCanonical == tags
-                    && m.Field == field
-                    && point.TimestampNs >= m.MinTime
-                    && point.TimestampNs <= m.MaxTime))
+                var lo = 0;
+                var hi = ranges.Count;
+                while (lo < hi)
+                {
+                    var mid = lo + ((hi - lo) >> 1);
+                    if (ranges[mid].MinTime <= point.TimestampNs) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (lo > 0 && point.TimestampNs <= ranges[lo - 1].MaxTime)
                     return true;
             }
         }
-
         return false;
     }
 

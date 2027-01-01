@@ -167,6 +167,35 @@ public sealed class CompactionReadConsistencyTests
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
 
+    [Fact]
+    public async Task ConfiguredServerQueryLimit_QueuesFastReadsAndReleasesAfterCancellation()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "miniinflux-request-gate-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var engine = new TsdbEngine(root, flushThreshold: 100000,
+                flushIntervalMs: 0, compactionIntervalMs: 0, rpCheckIntervalMs: 0);
+            await engine.WriteAsync("db", "autogen", Enumerable.Range(1, 20).Select(i => new Point
+            {
+                Measurement = "cpu", Tags = new() { ["host"] = "a" },
+                Fields = new() { ["value"] = FieldValue.FromInteger(i) }, TimestampNs = i
+            }).ToList());
+            var query = new QueryExecutor(maxQueryDurationMs: 10000, fairSegmentAdmission: true, maxConcurrentQueries: 1);
+            var chunked = query.ExecuteChunkedWithReport(engine, "db", "SELECT value FROM cpu", 2);
+            using var read = chunked.Responses.GetEnumerator();
+            Assert.True(read.MoveNext());
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+            var queued = await Task.Run(() => query.ExecuteWithReport(engine, "db",
+                "SELECT count(value) FROM cpu", cancellation.Token));
+            Assert.True(queued.Report.Canceled);
+            read.Dispose();
+            var after = query.ExecuteWithReport(engine, "db", "SELECT count(value) FROM cpu");
+            Assert.Null(after.Report.Error);
+            Assert.Equal(20L, Convert.ToInt64(Assert.Single(Assert.Single(after.Response.Results[0].Series!).Values)[1]));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
     private static void AssertCount(QueryExecutor query, TsdbEngine engine)
     {
         var result = query.ExecuteWithReport(engine, "db", "SELECT count(value) FROM cpu");
