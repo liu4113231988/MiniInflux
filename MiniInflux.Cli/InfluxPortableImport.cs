@@ -25,12 +25,14 @@ internal static class InfluxPortableImport
     internal readonly record struct Result(string Manifest, string Data, int Shards, long FieldValues, bool DryRun);
 
     internal static Result Import(string source, string target, string inspector, MiniInfluxOptions options, bool dryRun, string? database = null,
-        int targetMiB = OfflineShardRepacker.DefaultTargetMiB)
+        int targetMiB = OfflineShardRepacker.DefaultTargetMiB, ImportProgress? progress = null)
     {
         if (!Path.IsPathFullyQualified(inspector) || !File.Exists(inspector))
             throw new ArgumentException("--influx-inspect must be the absolute path to an installed InfluxDB 1.12 influx_inspect executable");
 
+        progress?.Stage("planning", $"source={source} target={target} database={database ?? "(all)"} dry_run={dryRun}");
         var plan = PlanBackup(source, database);
+        progress?.SetTotal(plan.Shards.Count);
         target = Path.TrimEndingDirectorySeparator(Path.GetFullPath(target));
         var targetParent = Path.GetDirectoryName(target)
             ?? throw new ArgumentException("--data must be a new directory, not a filesystem root");
@@ -45,6 +47,7 @@ internal static class InfluxPortableImport
 
         Directory.CreateDirectory(targetParent);
         var work = Path.Combine(targetParent, ".influx-import-" + Guid.NewGuid().ToString("N"));
+        progress?.Stage("prepare", $"manifest={plan.Manifest} staging_path={work} (target stays empty until publication)");
         if (OperatingSystem.IsWindows()) Directory.CreateDirectory(work);
         else Directory.CreateDirectory(work, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
@@ -75,27 +78,42 @@ internal static class InfluxPortableImport
                     foreach (var policy in policies) engine.Meta.EnsureRp(db.Key, policy);
                 }
 
+                int completed = 0;
                 foreach (var shard in plan.Shards)
                 {
+                    var shardDetail = $"source_shard={shard.Database}/{shard.Policy}/{shard.Id} archive={Path.GetFileName(shard.Archive)} archive_uncompressed_bytes={shard.UncompressedBytes}";
+                    progress?.Stage("extract", shardDetail);
                     Directory.CreateDirectory(extractPath);
+                    int tsmCount;
                     try
                     {
-                        var tsmCount = ExtractShard(shard, extractPath);
-                        if (tsmCount == 0) continue;
-                        Verify(inspector, extractPath, tsmCount);
-                        count = checked(count + RunInspector(inspector,
-                            ["export", "-out", "-", "-lponly", "-datadir", extractPath, "-waldir", emptyWal, "-database", shard.Database, "-retention", shard.Policy],
-                            stdout => WriteLines(stdout, engine, shard, compactCheckInterval), allowExportProgress: true));
-                        engine.CompactImportSegments(shard.Database, shard.Policy, finish: false);
+                        tsmCount = ExtractShard(shard, extractPath);
+                        if (tsmCount > 0)
+                        {
+                            progress?.Stage("verify", $"{shardDetail} tsm_files={tsmCount}");
+                            Verify(inspector, extractPath, tsmCount);
+                            progress?.Stage("decode_write", shardDetail);
+                            count = checked(count + RunInspector(inspector,
+                                ["export", "-out", "-", "-lponly", "-datadir", extractPath, "-waldir", emptyWal, "-database", shard.Database, "-retention", shard.Policy],
+                                stdout => WriteLines(stdout, engine, shard, compactCheckInterval, progress, shardDetail), allowExportProgress: true));
+                            progress?.Stage("compact", shardDetail);
+                            engine.CompactImportSegments(shard.Database, shard.Policy, finish: false);
+                        }
                     }
                     finally
                     {
                         Directory.Delete(extractPath, recursive: true);
                     }
+                    completed++;
+                    progress?.Stage("shard_complete", $"{shardDetail} tsm_files={tsmCount}", completed);
                 }
+                progress?.Stage("flush", "all source archives processed; flushing staged data");
                 engine.FlushAll();
-                OfflineShardRepacker.Run(engine, null, null, targetMiB, importOrdering: true, reencode: true,
-                    queryBlockPoints: options.Storage.CompactionBlockPoints == 8192 ? null : options.Storage.CompactionBlockPoints);
+                progress?.Stage("repack", "final packing of staged segments; archive percentage is not overall progress");
+                var packed = OfflineShardRepacker.Run(engine, null, null, targetMiB, importOrdering: true, reencode: true,
+                    queryBlockPoints: options.Storage.CompactionBlockPoints == 8192 ? null : options.Storage.CompactionBlockPoints,
+                    progress: progress == null ? null : detail => progress.Stage("repack", detail));
+                progress?.Stage("save_metadata", $"segment_files={packed.FilesBefore}->{packed.FilesAfter} segment_bytes={packed.BytesBefore}->{packed.BytesAfter}");
                 engine.Meta.Save();
                 if (!engine.Health.WriteAvailable || engine.Health.FailureCount != 0)
                     throw new IOException("MiniInflux storage reported a failure while importing");
@@ -103,14 +121,21 @@ internal static class InfluxPortableImport
 
             if (!dryRun)
             {
+                progress?.Stage("publish", $"publishing staged data to {target}");
                 EnsureEmptyTarget(target);
                 if (Directory.Exists(target)) Directory.Delete(target, recursive: false);
                 Directory.Move(resultPath, target);
             }
             return new Result(plan.Manifest, target, plan.Shards.Count, count, dryRun);
         }
+        catch
+        {
+            progress?.Failure();
+            throw;
+        }
         finally
         {
+            progress?.Stage("cleanup", $"staging_path={work}");
             Directory.Delete(work, recursive: true);
         }
     }
@@ -555,7 +580,7 @@ internal static class InfluxPortableImport
         catch (System.ComponentModel.Win32Exception) { /* An exit raced with Kill. */ }
     }
 
-    private static long WriteLines(TextReader stdout, TsdbEngine engine, Shard shard, long compactCheckInterval)
+    private static long WriteLines(TextReader stdout, TsdbEngine engine, Shard shard, long compactCheckInterval, ImportProgress? progress, string shardDetail)
     {
         var batch = new List<Point>(BatchPoints);
         int chars = 0;
@@ -580,16 +605,23 @@ internal static class InfluxPortableImport
             if (batch.Count >= BatchPoints || chars >= BatchChars)
             {
                 engine.Write(shard.Database, shard.Policy, batch);
+                progress?.AddFields(batch.Count);
                 batch.Clear();
                 chars = 0;
                 if (lines >= nextCompactCheck)
                 {
+                    progress?.Stage("compact", shardDetail);
                     engine.CompactImportSegments(shard.Database, shard.Policy, finish: false);
+                    progress?.Stage("decode_write", shardDetail);
                     nextCompactCheck = lines + compactCheckInterval;
                 }
             }
         }
-        if (batch.Count > 0) engine.Write(shard.Database, shard.Policy, batch);
+        if (batch.Count > 0)
+        {
+            engine.Write(shard.Database, shard.Policy, batch);
+            progress?.AddFields(batch.Count);
+        }
         return lines;
     }
 

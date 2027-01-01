@@ -20,6 +20,9 @@ public static class ManagementCli
             return 2;
         }
 
+        if (command != "import" && HasFlag(commandArgs, "--quiet"))
+            return WriteError(error, "--quiet is only supported by import");
+
         if (command != "repack" && HasFlag(commandArgs, "--reencode"))
             return WriteError(error, "--reencode is only supported by repack");
         if (command != "repack" && HasFlag(commandArgs, "--high-compression"))
@@ -48,7 +51,7 @@ public static class ManagementCli
     {
         "--data", "--format", "--path", "--points", "--concurrency", "--dry-run",
         "--db", "--measurement", "--help", "-h", "--influx-inspect", "--output", "--rp", "--target-mib",
-        "--reencode", "--high-compression", "--query-block-points",
+        "--reencode", "--high-compression", "--query-block-points", "--quiet",
         // Global storage/WAL overrides parsed by CommandLineOptions.
         "--flush-threshold", "--wal-fsync", "--wal-fsync-interval-ms", "--wal-sync-on-write", "--wal-max-file-bytes",
         "--storage-max-series-per-database", "--storage-max-fields-per-measurement",
@@ -57,7 +60,7 @@ public static class ManagementCli
 
     private static readonly HashSet<string> FlagOptions = new(StringComparer.OrdinalIgnoreCase)
     {
-        "--dry-run", "--help", "-h", "--reencode", "--high-compression"
+        "--dry-run", "--help", "-h", "--reencode", "--high-compression", "--quiet"
     };
 
     /// <summary>
@@ -1177,7 +1180,7 @@ public static class ManagementCli
 
     private static int RunImport(string[] args, MiniInfluxOptions options, TextWriter output, TextWriter error)
     {
-        const string usage = "Usage: miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--db NAME] [--target-mib 1..512] [--dry-run]";
+        const string usage = "Usage: miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--db NAME] [--target-mib 1..512] [--dry-run] [--quiet]";
         if (HasFlag(args, "--help") || HasFlag(args, "-h"))
         {
             output.WriteLine(usage);
@@ -1199,7 +1202,10 @@ public static class ManagementCli
         try
         {
             var database = TryGetOption(args, "--db", out var name) ? name : null;
-            var result = InfluxPortableImport.Import(source, target, inspector, options, HasFlag(args, "--dry-run"), database, ParseRepackTarget(args));
+            using var progress = HasFlag(args, "--quiet") ? null : new ImportProgress(error);
+            var result = InfluxPortableImport.Import(source, target, inspector, options, HasFlag(args, "--dry-run"), database, ParseRepackTarget(args), progress);
+            progress?.Stage(result.DryRun ? "dry_run_complete" : "complete",
+                $"data_path={result.Data} field_values={result.FieldValues}");
             if (format == "json")
             {
                 using var bytes = new MemoryStream();
@@ -1309,9 +1315,10 @@ public static class ManagementCli
         output.WriteLine("    Prepare a backup at DIR for restore. The server must be restarted to apply.");
         output.WriteLine("    --dry-run validates the backup without preparing the restore.");
         output.WriteLine();
-        output.WriteLine("  miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--db NAME] [--target-mib 1..512] [--dry-run] [--format text|json]");
+        output.WriteLine("  miniinfluxctl import influxdb-portable --path DIR|FILE.manifest --data NEW_DIR --influx-inspect ABSOLUTE_PATH [--db NAME] [--target-mib 1..512] [--dry-run] [--quiet] [--format text|json]");
         output.WriteLine("    Use the matching official InfluxDB 1.12 influx_inspect decoder; no InfluxDB server is required.");
         output.WriteLine("    Imports recorded data only. Dry run imports and validates in staging, then discards it.");
+        output.WriteLine("    Progress is logged to stderr (heartbeat every 10 seconds); --quiet suppresses progress, not errors.");
         return 0;
     }
 

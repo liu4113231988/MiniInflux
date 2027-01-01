@@ -101,8 +101,14 @@ run_cli import influxdb-portable --path "$tmp/portable" --data "$tmp/target" --i
 # The unfiltered import includes both databases; --db selects both RPs from just plant.
 test -d "$tmp/target/db/auxiliary"
 run_cli import influxdb-portable --path "$tmp/portable" --db plant --data "$tmp/plant-only" \
-    --influx-inspect "$inspect" --flush-threshold 4096 --storage-compaction-block-points 1024 --format json |
-    jq -e '.Database == "plant" and .Shards == 2 and .DryRun == false' >/dev/null
+    --influx-inspect "$inspect" --flush-threshold 4096 --storage-compaction-block-points 1024 --format json \
+    >"$tmp/import-result.json" 2>"$tmp/import-progress.log"
+jq -e '.Database == "plant" and .Shards == 2 and .DryRun == false' "$tmp/import-result.json" >/dev/null
+grep -F 'phase=shard_complete source_shards=2/2 (100.0%)' "$tmp/import-progress.log"
+grep -F 'phase=repack ' "$tmp/import-progress.log"
+grep -F 'phase=publish ' "$tmp/import-progress.log"
+grep -F 'phase=complete ' "$tmp/import-progress.log"
+cat "$tmp/import-progress.log"
 test -d "$tmp/plant-only/db/plant/archived"
 test ! -e "$tmp/plant-only/db/auxiliary"
 segments=$(find "$tmp/plant-only/db/plant/autogen" -name '*.seg' -type f | wc -l)

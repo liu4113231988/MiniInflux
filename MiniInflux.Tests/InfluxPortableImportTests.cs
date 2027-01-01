@@ -84,8 +84,96 @@ public sealed class InfluxPortableImportTests : IDisposable
         FakeInspector(emitWarning: true);
         Assert.Equal(2, ManagementCli.TryRun(command, options, output, error));
         Assert.Contains("unable to read key", error.ToString());
+        Assert.Contains("phase=dry_run_complete ", error.ToString());
+        Assert.Contains("import failed phase=decode_write ", error.ToString());
+        Assert.DoesNotContain("phase=complete ", error.ToString());
         Assert.False(Directory.Exists(target));
         Assert.Empty(Directory.GetDirectories(_root, ".influx-import-*"));
+    }
+
+    [Fact]
+    public void Import_ProgressAndJsonResult_KeepSeparateStreamsAndReportFinalPublication()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var source = MakeBackup();
+        var target = Path.Combine(_root, "target");
+        var inspector = FakeInspector(emitWarning: false);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var command = new[] { "import", "influxdb-portable", "--path", source, "--data", target,
+            "--influx-inspect", inspector, "--format", "json" };
+        Assert.Equal(0, ManagementCli.TryRun(command, CommandLineOptions.Parse(command), output, error));
+        using var json = JsonDocument.Parse(output.ToString());
+        Assert.Equal(1, json.RootElement.GetProperty("FieldValues").GetInt64());
+        Assert.False(json.RootElement.GetProperty("DryRun").GetBoolean());
+        Assert.True(Directory.Exists(target));
+        string log = error.ToString();
+        foreach (string phase in new[] { "planning", "prepare", "extract", "verify", "decode_write",
+                     "compact", "shard_complete", "flush", "repack", "save_metadata", "publish", "cleanup", "complete" })
+            Assert.Contains($"phase={phase} ", log);
+        Assert.Contains("source_shards=1/1 (100.0%)", log);
+        Assert.Contains("staged_field_values=1", log);
+        Assert.Contains("staging_path=", log);
+        Assert.Contains("segment_files=", log);
+        Assert.True(log.IndexOf("phase=publish ", StringComparison.Ordinal) <
+                    log.IndexOf("phase=complete ", StringComparison.Ordinal));
+        Assert.Empty(Directory.GetDirectories(_root, ".influx-import-*"));
+    }
+
+    [Fact]
+    public void Import_QuietSuppressesProgressButNotErrors()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var source = MakeBackup();
+        var target = Path.Combine(_root, "target");
+        var inspector = FakeInspector(emitWarning: false);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var command = new[] { "import", "influxdb-portable", "--path", source, "--data", target,
+            "--influx-inspect", inspector, "--quiet" };
+        Assert.Equal(0, ManagementCli.TryRun([..command, "--dry-run"], CommandLineOptions.Parse(command), output, error));
+        Assert.Empty(error.ToString());
+        Assert.Contains("dry run", output.ToString());
+        Assert.False(Directory.Exists(target));
+        FakeInspector(emitWarning: true);
+        Assert.Equal(2, ManagementCli.TryRun(command, CommandLineOptions.Parse(command), output, error));
+        Assert.Contains("unable to read key", error.ToString());
+        Assert.DoesNotContain("phase=", error.ToString());
+        Assert.False(Directory.Exists(target));
+    }
+
+    [Fact]
+    public void Progress_HeartbeatWhileStageBlocked_ReportsCountersAndStopsOnDispose()
+    {
+        using var writer = new HeartbeatWriter();
+        using (var progress = new ImportProgress(writer, TimeSpan.FromMilliseconds(25)))
+        {
+            progress.SetTotal(3);
+            progress.Stage("decode_write", "source_shard=db/autogen/2", completed: 1);
+            progress.AddFields(4096);
+            Assert.True(writer.Heartbeat.Wait(TimeSpan.FromSeconds(5)));
+        }
+        var log = writer.ToString();
+        Assert.Contains("import heartbeat phase=decode_write", log);
+        Assert.Contains("source_shards=1/3 (33.3%)", log);
+        Assert.Contains("staged_field_values=4096", log);
+    }
+
+    private sealed class HeartbeatWriter : StringWriter
+    {
+        internal readonly ManualResetEventSlim Heartbeat = new();
+        public override void WriteLine(string? value)
+        {
+            base.WriteLine(value);
+            if (value?.Contains("import heartbeat phase=decode_write", StringComparison.Ordinal) == true
+                && value.Contains("staged_field_values=4096", StringComparison.Ordinal))
+                Heartbeat.Set();
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) Heartbeat.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     [Fact]

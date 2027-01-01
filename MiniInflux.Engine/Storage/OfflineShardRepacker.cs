@@ -23,7 +23,7 @@ internal static class OfflineShardRepacker
 
     internal static ShardRepackResult Run(TsdbEngine engine, string? db, string? rp, int targetMiB,
         bool importOrdering = false, int catalogBlockLimit = MaxCatalogBlocks, bool reencode = false,
-        bool highCompression = false, int? queryBlockPoints = null)
+        bool highCompression = false, int? queryBlockPoints = null, Action<string>? progress = null)
     {
         if (queryBlockPoints is { } points)
         {
@@ -68,6 +68,7 @@ internal static class OfflineShardRepacker
                             .Select(p => Path.Combine(dir, p))).ToArray();
                 }
                 var size = files.Sum(path => new FileInfo(path).Length);
+                progress?.Invoke($"target_shard={name}/{policy.Name}/{shard.Id} input_files={files.Length} input_bytes={size}");
                 before += files.Length;
                 bytesBefore += size;
                 if (!rewriteSingleFile && files.Length < 2)
