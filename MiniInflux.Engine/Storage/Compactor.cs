@@ -944,7 +944,17 @@ public sealed class Compactor
 
     private bool FinalizeCompaction(string db, string rp, int shardId, List<FileCandidate> sourceFiles, List<string> mergedPaths)
     {
-        using var publication = _beginPublish?.Invoke();
+        IDisposable? acquired;
+        try { acquired = _beginPublish?.Invoke(); }
+        catch (Exception ex)
+        {
+            // Publication never started: these paths are only the outputs of this
+            // attempt. Keep every registered source and remove the unpublished files.
+            _health?.RecordFailure("compaction_publish", ex);
+            foreach (var p in mergedPaths) TryDelete(p);
+            return false;
+        }
+        using var publication = acquired;
         bool replaced;
         try
         {

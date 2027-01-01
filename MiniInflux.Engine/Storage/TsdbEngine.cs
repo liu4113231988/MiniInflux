@@ -28,6 +28,7 @@ public class TsdbEngine : IDisposable
         public Dictionary<SeriesKey, List<BufferedPoint>> BySeries = new();
         public WalPosition ReplayFloor;
         public long MinTimestamp;
+        public long MaxTimestamp;
         public long SnapshotBytes;
         public Task Task = Task.CompletedTask;
     }
@@ -72,6 +73,11 @@ public class TsdbEngine : IDisposable
     /// <summary>Keep compaction inputs and metadata stable until the read is disposed.</summary>
     public IDisposable AcquireSegmentRead(CancellationToken cancellationToken = default) =>
         _segmentPublication.Read(cancellationToken);
+
+    // Only independent entry points use publisher-priority admission. Nested reads
+    // within an existing lease retain the non-blocking admission contract.
+    internal IDisposable AcquireQuerySegmentRead(CancellationToken cancellationToken = default) =>
+        _segmentPublication.Read(cancellationToken, fairAdmission: true);
     // ponytail: per-query materialization budget. ReadAllPoints enforces this *while* reading segments
     // (not just after, as the QueryExecutor layer does) so a huge LIMIT-less query cannot blow up the
     // process heap before the executor's post-hoc memory check ever runs.
@@ -81,6 +87,10 @@ public class TsdbEngine : IDisposable
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _segmentMetadataIndexReady = new(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, List<BufferedPoint>> _buf = new(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Dictionary<SeriesKey, List<BufferedPoint>>> _bufBySeries = new(StringComparer.Ordinal);
+    // Bounds are maintained under the same per-RP lock as the list. Keep the
+    // generation identity so a missing/stale entry can only disable pruning.
+    private sealed record BufferTimeBounds(List<BufferedPoint> Points, int Count, long Min, long Max);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, BufferTimeBounds> _bufferTimeBounds = new(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, WalPosition> _bufferReplayFloors = new(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _lastBufferWriteTicks = new(StringComparer.Ordinal);
     private readonly int _threshold;
@@ -778,7 +788,7 @@ public class TsdbEngine : IDisposable
         try
         {
             var key = K(db, rp);
-            var bufMatched = BufferedCandidates(key, meas, allowedTagsCanonical)
+            var bufMatched = BufferedCandidates(key, meas, allowedTagsCanonical, min, max)
                 .Where(p => Match(p, meas, min, max))
                 .Select(p => p.ToPoint());
             if (requestedFields != null)
@@ -1442,7 +1452,7 @@ public class TsdbEngine : IDisposable
         HashSet<string>? requestedFields, HashSet<string>? allowedTagsCanonical)
     {
         var result = new List<(string, long, Point)>();
-        foreach (var buffered in BufferedCandidates(key, measurement, allowedTagsCanonical))
+        foreach (var buffered in BufferedCandidates(key, measurement, allowedTagsCanonical, min, max))
         {
             if (!Match(buffered, measurement, min, max)
                 || (allowedTagsCanonical != null && !allowedTagsCanonical.Contains(buffered.SeriesKey.TagsCanonical))) continue;
@@ -1526,7 +1536,7 @@ public class TsdbEngine : IDisposable
         {
             // The publication lease prevents a captured buffer generation from being
             // retired into a segment while the immutable snapshot is read.
-            foreach (var point in BufferedCandidates(key, measurement, allowedTags))
+            foreach (var point in BufferedCandidates(key, measurement, allowedTags, min, max))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (Match(point, measurement, min, max)) return null;
@@ -1921,7 +1931,7 @@ public class TsdbEngine : IDisposable
         lk.EnterReadLock();
         try
         {
-            foreach (var bp in BufferedCandidates(key, meas, allowedTagsCanonical))
+            foreach (var bp in BufferedCandidates(key, meas, allowedTagsCanonical, min, max))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (Match(bp, meas, min, max)) buffered.Add(bp);
@@ -2070,7 +2080,7 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         try
         {
             var key = K(db, rp);
-            var matched = BufferedCandidates(key, meas, allowedTagsCanonical)
+            var matched = BufferedCandidates(key, meas, allowedTagsCanonical, min, max)
                 .Where(p => Match(p, meas, min, max))
                 .Select(p => p.ToPoint());
             if (requestedFields != null)
@@ -2101,7 +2111,7 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         try
         {
             var key = K(db, rp);
-            foreach (var buffered in BufferedCandidates(key, meas, allowedTagsCanonical))
+            foreach (var buffered in BufferedCandidates(key, meas, allowedTagsCanonical, min, max))
             {
                 if (!Match(buffered, meas, min, max))
                     continue;
@@ -2355,7 +2365,7 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
             _ensuredDbRp.TryRemove(ensured, out _);
         _lastValueCache.ClearDb(db);
         _globalLock.EnterWriteLock();
-        try { foreach (var k in _buf.Keys.Where(k => k.StartsWith(db + "|")).ToList()) { if (_buf[k].Count > 0) { Interlocked.Add(ref _bufferedPointCount, -_buf[k].Count); } _buf.TryRemove(k, out _); _bufBySeries.TryRemove(k, out _); // Do NOT dispose the removed lock: another thread may have obtained it via GetLock's
+        try { foreach (var k in _buf.Keys.Where(k => k.StartsWith(db + "|")).ToList()) { if (_buf[k].Count > 0) { Interlocked.Add(ref _bufferedPointCount, -_buf[k].Count); } _buf.TryRemove(k, out _); _bufBySeries.TryRemove(k, out _); _bufferTimeBounds.TryRemove(k, out _); // Do NOT dispose the removed lock: another thread may have obtained it via GetLock's
         // GetOrAdd right before the removal, and disposing it would pull an ObjectDisposedException
         // out from under that thread. The lock object is tiny and GC-collectable once unreferenced.
         _locks.TryRemove(k, out _); _bufferReplayFloors.TryRemove(k, out _); _lastBufferWriteTicks.TryRemove(k, out _); } if (_maxBufferBytes > 0) RecalculateBufferedBytes(); }
@@ -3056,6 +3066,7 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         var key = K(db, rp);
         _lastBufferWriteTicks.TryRemove(key, out _);
         _bufBySeries.TryRemove(key, out _);
+        _bufferTimeBounds.TryRemove(key, out _);
         UpdateBufferReplayFloor(key, l);
         if (updateCheckpoint)
             UpdateWalCheckpoint();
@@ -3154,10 +3165,12 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         var bySeries = _bufBySeries.TryGetValue(key, out var existingBySeries) ? existingBySeries : new Dictionary<SeriesKey, List<BufferedPoint>>();
         var replayFloor = _bufferReplayFloors.TryGetValue(key, out var floor) ? floor : default;
         long snapshotMinTs = long.MaxValue;
+        long snapshotMaxTs = long.MinValue;
         long snapshotBytes = 0;
         foreach (var bp in list)
         {
             if (bp.Compact.TimestampNs < snapshotMinTs) snapshotMinTs = bp.Compact.TimestampNs;
+            if (bp.Compact.TimestampNs > snapshotMaxTs) snapshotMaxTs = bp.Compact.TimestampNs;
             snapshotBytes += EstimateBufferedPointBytes(bp.Compact);
         }
         var fg = new FlushGeneration
@@ -3166,10 +3179,12 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
             BySeries = bySeries,
             ReplayFloor = replayFloor,
             MinTimestamp = snapshotMinTs,
+            MaxTimestamp = snapshotMaxTs,
             SnapshotBytes = snapshotBytes
         };
 
         _buf[key] = [];
+        _bufferTimeBounds.TryRemove(key, out _);
         _bufBySeries[key] = new Dictionary<SeriesKey, List<BufferedPoint>>();
         _bufferReplayFloors.TryRemove(key, out _);
         _lastBufferWriteTicks.TryRemove(key, out _);
@@ -3541,7 +3556,10 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
 
     private void AddBufferedPoints(string key, List<BufferedPoint> list, List<BufferedPoint> points)
     {
+        var previousCount = list.Count;
         list.AddRange(points);
+        var minTime = long.MaxValue;
+        var maxTime = long.MinValue;
         if (!_bufBySeries.TryGetValue(key, out var bySeries))
         {
             bySeries = new();
@@ -3550,6 +3568,8 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
 
         foreach (var point in points)
         {
+            minTime = Math.Min(minTime, point.Compact.TimestampNs);
+            maxTime = Math.Max(maxTime, point.Compact.TimestampNs);
             if (!bySeries.TryGetValue(point.SeriesKey, out var seriesPoints))
             {
                 seriesPoints = [];
@@ -3558,6 +3578,7 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
             seriesPoints.Add(point);
         }
 
+        ExtendBufferTimeBounds(key, list, previousCount, minTime, maxTime);
         Interlocked.Add(ref _bufferedPointCount, points.Count);
         if (_maxBufferBytes > 0)
             foreach (var point in points)
@@ -3660,7 +3681,10 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
             _bufBySeries[key] = bySeries;
         }
 
+        var previousCount = list.Count;
         list.EnsureCapacity(list.Count + pending.Count);
+        var minTime = long.MaxValue;
+        var maxTime = long.MinValue;
         var reserveBytes = _maxBufferBytes > 0;
         var sequenceStart = Interlocked.Add(ref _bufferSeq, pending.Count) - pending.Count + 1;
         long addedBytes = 0;
@@ -3671,10 +3695,14 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
             var desc = seriesDescs[compactPoints[i].SeriesIndex];
             var buffered = new BufferedPoint(compactPoints[i], desc, position, p.SeriesKey, sequenceStart + i);
             list.Add(buffered);
+            minTime = Math.Min(minTime, buffered.Compact.TimestampNs);
+            maxTime = Math.Max(maxTime, buffered.Compact.TimestampNs);
             ref var seriesPoints = ref CollectionsMarshal.GetValueRefOrAddDefault(bySeries, p.SeriesKey, out _);
             (seriesPoints ??= []).Add(buffered);
             if (reserveBytes) addedBytes += EstimateBufferedPointBytes(buffered.Compact);
         }
+
+        ExtendBufferTimeBounds(key, list, previousCount, minTime, maxTime);
 
         // Resolve new series under the shared gate: HashSet.Add is not thread-safe and concurrently
         // dropped measurements must not leave stale keys behind.
@@ -3700,24 +3728,63 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         _lastValueCache.UpdateDistinctSeries(key, latestBySeries);
     }
 
-    private IEnumerable<BufferedPoint> BufferedCandidates(string key, string? measurement, HashSet<string>? allowedTagsCanonical)
+    private static bool OverlapsBuffer(long lower, long upper, long? min, long? max) =>
+        (!min.HasValue || upper >= min.Value) && (!max.HasValue || lower <= max.Value);
+
+    private void ExtendBufferTimeBounds(string key, List<BufferedPoint> list, int previousCount,
+        long min, long max)
     {
-        // Yield the flushing generation first, then the active one. Flushing points were written
-        // earlier (lower seq), so active points must be applied last to win last-write-wins.
+        if (list.Count == previousCount) return;
+        if (previousCount != 0)
+        {
+            if (!_bufferTimeBounds.TryGetValue(key, out var bounds) || !ReferenceEquals(bounds.Points, list) || bounds.Count != previousCount)
+            {
+                // Incomplete metadata must never prove a negative. Repair from the entire
+                // generation; this is not expected in the normal append path.
+                min = long.MaxValue;
+                max = long.MinValue;
+                foreach (var p in list)
+                {
+                    min = Math.Min(min, p.Compact.TimestampNs);
+                    max = Math.Max(max, p.Compact.TimestampNs);
+                }
+            }
+            else
+            {
+                min = Math.Min(min, bounds.Min);
+                max = Math.Max(max, bounds.Max);
+            }
+        }
+        _bufferTimeBounds[key] = new BufferTimeBounds(list, list.Count, min, max);
+    }
+
+    private IEnumerable<BufferedPoint> BufferedCandidates(string key, string? measurement,
+        HashSet<string>? allowedTagsCanonical, long? min = null, long? max = null)
+    {
+        // A historical query should not walk every active or flushing point while holding
+        // the RP read lock. Only skip whole generations when exact inclusive bounds prove
+        // disjointness. Backdated writes widen the active bounds; missing bounds fail open.
+        var hasFlushing = _flushing.TryGetValue(key, out var fg)
+            && OverlapsBuffer(fg.MinTimestamp, fg.MaxTimestamp, min, max);
+        var hasActive = _buf.TryGetValue(key, out var active) && active.Count != 0
+            && (!_bufferTimeBounds.TryGetValue(key, out var bounds) || !ReferenceEquals(bounds.Points, active) || bounds.Count != active.Count
+                || OverlapsBuffer(bounds.Min, bounds.Max, min, max));
+
+        // Yield the flushing generation first, then the active one, preserving LWW.
         if (measurement == null || allowedTagsCanonical == null || allowedTagsCanonical.Count == 0)
         {
-            if (_flushing.TryGetValue(key, out var fg))
-                foreach (var p in fg.Points) yield return p;
-            if (_buf.TryGetValue(key, out var active))
-                foreach (var p in active) yield return p;
+            if (hasFlushing)
+                foreach (var p in fg!.Points) yield return p;
+            if (hasActive)
+                foreach (var p in active!) yield return p;
             yield break;
         }
 
-        if (_flushing.TryGetValue(key, out var fg2))
+        if (hasFlushing)
             foreach (var tags in allowedTagsCanonical)
-                if (fg2.BySeries.TryGetValue(new SeriesKey(measurement, tags), out var points))
+                if (fg!.BySeries.TryGetValue(new SeriesKey(measurement, tags), out var points))
                     foreach (var p in points) yield return p;
-        if (_bufBySeries.TryGetValue(key, out var activeBySeries))
+        if (hasActive && _bufBySeries.TryGetValue(key, out var activeBySeries))
             foreach (var tags in allowedTagsCanonical)
                 if (activeBySeries.TryGetValue(new SeriesKey(measurement, tags), out var points))
                     foreach (var p in points) yield return p;
@@ -3728,12 +3795,17 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
         if (list.Count == 0)
         {
             _bufBySeries.TryRemove(key, out _);
+            _bufferTimeBounds.TryRemove(key, out _);
             return;
         }
 
         var bySeries = new Dictionary<SeriesKey, List<BufferedPoint>>();
+        var min = long.MaxValue;
+        var max = long.MinValue;
         foreach (var point in list)
         {
+            min = Math.Min(min, point.Compact.TimestampNs);
+            max = Math.Max(max, point.Compact.TimestampNs);
             if (!bySeries.TryGetValue(point.SeriesKey, out var points))
             {
                 points = [];
@@ -3742,6 +3814,7 @@ public long GetFlushSnapshotByteCount() => Interlocked.Read(ref _flushSnapshotBy
             points.Add(point);
         }
         _bufBySeries[key] = bySeries;
+        _bufferTimeBounds[key] = new BufferTimeBounds(list, list.Count, min, max);
     }
 
     private List<SeriesKey> TrackSeriesKeys(string db, List<BufferedPoint> pts)

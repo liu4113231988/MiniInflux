@@ -79,6 +79,23 @@ public class StreamingCompactionTests : IDisposable
     }
 
     [Fact]
+    public void Compaction_PublishTimeout_KeepsRegisteredInputsAndRemovesUnpublishedOutputs()
+    {
+        using var engine = new TsdbEngine(_testDir, flushThreshold: 1, rpCheckIntervalMs: 0,
+            flushIntervalMs: 0, compactionIntervalMs: 0);
+        engine.Write("db", "autogen", [PointAt(1, Ns(1))]);
+        engine.Write("db", "autogen", [PointAt(2, Ns(2))]);
+        var inputs = Directory.GetFiles(_testDir, "*.seg", SearchOption.AllDirectories).Order().ToArray();
+        var compactor = new Compactor(engine.Meta, new ShardManager(engine.RootPath, engine.Meta),
+            engine.Tombstones, engine.Schema, maxL0Segments: 2, maxL1Segments: 99,
+            health: engine.Health, beginPublish: () => throw new TimeoutException("test publish timeout"));
+        Assert.Equal(0, compactor.CompactAll());
+        Assert.Equal("compaction_publish", engine.Health.LastFailureComponent);
+        Assert.Equal(inputs, Directory.GetFiles(_testDir, "*.seg", SearchOption.AllDirectories).Order().ToArray());
+        Assert.Equal(2, engine.ReadAllPoints("db", "autogen", "cpu", null, null).Count);
+    }
+
+    [Fact]
     public async Task CompactAll_InterleavedDuplicateTimestamps_NewestInputWins()
     {
         using var engine = new TsdbEngine(_testDir, flushThreshold: 1, rpCheckIntervalMs: 0, flushIntervalMs: 0, compactionIntervalMs: 0);

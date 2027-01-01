@@ -1,19 +1,21 @@
 namespace MiniInflux.Net10.Storage;
 
 // Leases are not thread-affine: streaming responses can resume on another thread.
-// Nested readers are allowed even when a publisher is waiting. Blocking them would
-// deadlock a query that calls another engine read while retaining its outer lease.
+// Independent server queries wait for a queued publisher. Nested reads do not:
+// blocking those would deadlock a query that already retains an outer lease.
 internal sealed class SegmentPublicationGate
 {
     private readonly object sync = new();
     private int readers;
+    private int waitingPublishers;
+    internal int WaitingPublishers { get { lock (sync) return waitingPublishers; } }
     private bool publishing;
 
-    public IDisposable Read(CancellationToken cancellationToken = default)
+    public IDisposable Read(CancellationToken cancellationToken = default, bool fairAdmission = false)
     {
         lock (sync)
         {
-            while (publishing)
+            while (publishing || (fairAdmission && waitingPublishers != 0))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 Monitor.Wait(sync, 50);
@@ -34,16 +36,26 @@ internal sealed class SegmentPublicationGate
         var deadline = waitMillis > 0 ? Environment.TickCount64 + waitMillis : long.MaxValue;
         lock (sync)
         {
-            while (publishing || readers != 0)
+            waitingPublishers++;
+            try
             {
+                while (publishing || readers != 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (Environment.TickCount64 >= deadline)
+                        throw new TimeoutException("timed out waiting for in-flight segment readers to finish");
+                    Monitor.Wait(sync, 50);
+                }
                 cancellationToken.ThrowIfCancellationRequested();
-                if (Environment.TickCount64 >= deadline)
-                    throw new TimeoutException("timed out waiting for in-flight segment readers to finish");
-                Monitor.Wait(sync, 50);
+                publishing = true;
+                return new Lease(this, true);
             }
-            cancellationToken.ThrowIfCancellationRequested();
-            publishing = true;
-            return new Lease(this, true);
+            finally
+            {
+                waitingPublishers--;
+                // A cancellation/timeout must not leave independent queries blocked.
+                Monitor.PulseAll(sync);
+            }
         }
     }
 

@@ -143,7 +143,8 @@ builder.Services.AddSingleton(new QueryExecutor(
     options.Storage.MaxResponseRows,
     options.Storage.MaxQueryPoints,
     options.Storage.MaxQueryDurationMs,
-    options.Storage.MaxQueryMemoryBytes));
+    options.Storage.MaxQueryMemoryBytes,
+    fairSegmentAdmission: true));
 builder.Services.AddSingleton(options);
 builder.Services.AddSingleton(tokenStore);
 builder.Services.AddSingleton(authenticationGuard);

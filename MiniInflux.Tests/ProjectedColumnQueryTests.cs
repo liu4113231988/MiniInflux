@@ -117,6 +117,59 @@ public sealed class ProjectedColumnQueryTests : IDisposable
     }
 
     [Fact]
+    public async Task HistoricalWindowSkipsOnlyDisjointBufferGenerations()
+    {
+        using var disk = Engine("buffer-range");
+        await disk.WriteAsync("db", "autogen", [P("a", 1, 1), P("a", 2, 2)]);
+        disk.FlushAll();
+        await disk.WriteAsync("db", "autogen", [P("a", 1000, 10), P("b", 2000, 20)]);
+        const string history = "SELECT count(value),sum(value) FROM cpu WHERE time >= 1 AND time <= 2 GROUP BY time(10ns)";
+        var historical = Q(disk, history);
+        Assert.True(historical.Report.UsedProjectedColumnScan);
+        Assert.Equal(3d, Assert.Single(Assert.Single(historical.Response.Results[0].Series!).Values)[2]);
+        // Out-of-order duplicate widens the active range and must force LWW merge.
+        await disk.WriteAsync("db", "autogen", [P("a", 2, 100)]);
+        var updated = Q(disk, history);
+        Assert.False(updated.Report.UsedProjectedColumnScan);
+        Assert.Equal(101d, Assert.Single(Assert.Single(updated.Response.Results[0].Series!).Values)[2]);
+        var recent = Q(disk, "SELECT value FROM cpu WHERE time >= 1000 AND time <= 2000 ORDER BY time ASC");
+        Assert.Equal(2, recent.Response.Results[0].Series!.Sum(s => s.Values.Count));
+        disk.FlushAll();
+        // A new generation must not inherit the previous range, including at exact boundaries.
+        await disk.WriteAsync("db", "autogen", [P("a", 2, 200)]);
+        var afterFlush = Q(disk, history);
+        Assert.Equal(201d, Assert.Single(Assert.Single(afterFlush.Response.Results[0].Series!).Values)[2]);
+    }
+
+    [Fact]
+    public async Task ReplayedAndFlushingBuffersKeepLateWritesVisible()
+    {
+        var path = Path.Combine(_root, "replay-range");
+        using (var disk = new TsdbEngine(path, flushThreshold: 100000, rpCheckIntervalMs: 0,
+                   flushIntervalMs: 0, compactionIntervalMs: 0, walSyncOnWrite: true))
+        {
+            await disk.WriteAsync("db", "autogen", [P("a", 1, 1)]);
+            disk.FlushAll();
+        }
+        // Emulate a crash with a durable but not yet checkpointed WAL append.
+        using (var wal = new WalManager(Path.Combine(path, "wal"), syncOnWrite: true))
+            wal.AppendBatch("db", "autogen", [P("a", 9000, 9), P("a", 1, 10)]);
+        using var reopened = new TsdbEngine(path, flushThreshold: 4096, rpCheckIntervalMs: 0,
+            flushIntervalMs: 0, compactionIntervalMs: 0);
+        reopened.Recover();
+        Assert.True(reopened.GetBufferedPointCount() >= 2);
+        const string sql = "SELECT count(value),sum(value) FROM cpu WHERE time >= 1 AND time <= 1 GROUP BY time(10ns)";
+        Assert.Equal(10d, Assert.Single(Assert.Single(Q(reopened, sql).Response.Results[0].Series!).Values)[2]);
+        await reopened.WriteAsync("db", "autogen", Enumerable.Range(0, 4200)
+            .Select(i => P("a", 10000 + i, i)).ToList());
+        await reopened.WriteAsync("db", "autogen", [P("a", 1, 15)]);
+        for (var i = 0; i < 5; i++)
+            Assert.Equal(15d, Assert.Single(Assert.Single(Q(reopened, sql).Response.Results[0].Series!).Values)[2]);
+        reopened.FlushAll();
+        Assert.Equal(15d, Assert.Single(Assert.Single(Q(reopened, sql).Response.Results[0].Series!).Values)[2]);
+    }
+
+    [Fact]
     public async Task OverlappingAndBufferedWrites_UseMergeAndPreserveLatestValue()
     {
         using var disk = Engine("disk");

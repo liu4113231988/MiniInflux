@@ -87,17 +87,23 @@ public sealed class QueryExecutor
     private readonly int _maxQueryPoints;
     private readonly int _maxQueryDurationMs;
     private readonly long _maxQueryMemoryBytes;
+    private readonly bool _fairSegmentAdmission;
     public QueryExecutor(
         int maxResponseRows = 100_000,
         int maxQueryPoints = 1_000_000,
         int maxQueryDurationMs = 0,
-        long maxQueryMemoryBytes = 0)
+        long maxQueryMemoryBytes = 0,
+        bool fairSegmentAdmission = false)
     {
         _maxResponseRows = maxResponseRows;
         _maxQueryPoints = maxQueryPoints;
         _maxQueryDurationMs = maxQueryDurationMs;
         _maxQueryMemoryBytes = maxQueryMemoryBytes;
+        _fairSegmentAdmission = fairSegmentAdmission;
     }
+
+    private IDisposable AcquireEntryRead(TsdbEngine engine, CancellationToken token) =>
+        _fairSegmentAdmission ? engine.AcquireQuerySegmentRead(token) : engine.AcquireSegmentRead(token);
 
     public Task<QueryResponse> ExecuteAsync(TsdbEngine e, string? db, string q, CancellationToken cancellationToken = default, IReadOnlyDictionary<string, System.Text.Json.JsonElement>? queryParams = null)
         => Task.FromResult(ExecuteWithReport(e, db, q, cancellationToken, queryParams).Response);
@@ -153,7 +159,7 @@ public sealed class QueryExecutor
             var token = linkedCts.Token;
 
             Req(q.SourceDatabase ?? db);
-            using var segmentRead = e.AcquireSegmentRead(token);
+            using var segmentRead = AcquireEntryRead(e, token);
             var sourceDb = q.SourceDatabase ?? db!;
             var sourceRp = q.SourceRpName ?? e.GetDefaultRpName(sourceDb);
             var retentionMin = e.GetRetentionCutoffNs(sourceDb, sourceRp);
@@ -318,7 +324,9 @@ public sealed class QueryExecutor
 
             var parsed = ParseAndBind(q, queryParams);
             t_timeZone.Value = ResolveTimeZone(parsed.GroupByTimeZone);
-            using var segmentRead = parsed.Kind == QueryKind.Select ? e.AcquireSegmentRead(token) : null;
+            using var segmentRead = parsed.Kind == QueryKind.Select
+                || (parsed.Kind == QueryKind.Explain && parsed.ExplainAnalyze)
+                ? AcquireEntryRead(e, token) : null;
             QueryResponse response;
             if (CanStreamRawSelectResponse(e, db, parsed))
             {
@@ -424,7 +432,7 @@ public sealed class QueryExecutor
             ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token)
             : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var queryId = RegisterActiveQuery(queryText, db, linkedCts);
-        using var enumerator = StreamRawSelectChunks(e, db, q, chunkSize, report, linkedCts.Token).GetEnumerator();
+        using var enumerator = StreamRawSelectChunks(e, db, q, chunkSize, report, linkedCts.Token, independentEntry: true).GetEnumerator();
 
         try
         {
@@ -479,9 +487,10 @@ public sealed class QueryExecutor
         }
     }
 
-    IEnumerable<QueryResponse> StreamRawSelectChunks(TsdbEngine e, string? db, ParsedQuery q, int chunkSize, QueryExecutionReport report, CancellationToken cancellationToken)
+    IEnumerable<QueryResponse> StreamRawSelectChunks(TsdbEngine e, string? db, ParsedQuery q, int chunkSize, QueryExecutionReport report, CancellationToken cancellationToken,
+        bool independentEntry = false)
     {
-        using var segmentRead = e.AcquireSegmentRead(cancellationToken);
+        using var segmentRead = independentEntry ? AcquireEntryRead(e, cancellationToken) : e.AcquireSegmentRead(cancellationToken);
         Req(q.SourceDatabase ?? db);
         var sourceDb = q.SourceDatabase ?? db!;
         var sourceRp = q.SourceRpName ?? e.GetDefaultRpName(sourceDb);
